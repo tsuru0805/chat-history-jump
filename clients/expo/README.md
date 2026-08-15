@@ -71,8 +71,25 @@ one real iOS trap lives:
 > offset 0, `loadOlder()` fires, the pending anchor is released at the entry of the pager
 > (docs §4 rule 3), 40 older rows are prepended — and the app opens in the middle of the
 > archive instead of at the newest message. We shipped exactly that bug for an hour.
-> The fix in `HistoryList.tsx`: the paging gate is `onScrollBeginDrag` — a real finger — and
-> momentum only counts while that flag is set.
+
+The fix is docs §4's scroll-provenance gate, and it lives in **`src/scrollGate.ts`** — a pure
+module the list feeds callbacks into, so every sequence is a unit test
+(`__tests__/scrollGate.test.ts`) instead of a flick on a simulator:
+
+* `onScrollBeginDrag` opens the gate — a real finger, the only thing that ever opens it;
+* `onScrollEndDrag` closes it **unless** the release velocity says a coast is coming. This is
+  the second half we first got wrong: iOS only fires `onMomentumScrollEnd` when a drag ends
+  with residual velocity, so a slow drag (or a flick that stops dead) used to leave the flag
+  `true` forever and the *next* programmatic scroll paged;
+* `onMomentumScrollBegin` can only *confirm* a coast a gesture already opened the gate for —
+  never open it (that is the trap above);
+* `onMomentumScrollEnd` closes it, and a `MOMENTUM_GRACE_MS` timer closes it anyway if the
+  predicted coast never starts (or the platform reports no velocity, as on Android);
+* every programmatic scroll — the store's `setScroller` callback, a new generation, the
+  `onScrollToIndexFailed` recovery — closes it *before* scrolling.
+
+`pageDecision(gate, metrics, caps)` is the whole paging rule: our own scrolling never pages,
+whatever the offset says.
 
 Other §6 details that are load-bearing: `keyExtractor` is seq-based (`m-<seq>` /
 `day-<day>-<seq>`, never the index), there is **no** `getItemLayout` (rows are variable
@@ -95,12 +112,21 @@ loop (bounded retries, keyed by generation) because an unmounted row has no layo
   calendars keep their own query, hits, cursor and generation. Nothing is copied across, so a
   `before_seq` int can never be sent to `/search`, which wants an opaque string cursor.
 * **A hit list outlives the stream it launched** (§8 rule 4). Tapping a hit reads
-  `hit.conversation_id` at tap time; the list is not cleared by the jump. The per-conversation
-  hit list survives a conversation switch too, but its `before_seq` belongs to the old cid, so
-  paging is blocked until the query is re-issued (`search.conv.cid`).
+  `hit.conversation_id` at tap time; the list is not cleared by the jump. A cross-conversation
+  `jumpTo` keeps the per-conversation hit list too, but its `before_seq` belongs to the old
+  cid, so paging is blocked until the query is re-issued (`search.conv.cid`).
+* **An explicit conversation switch is the other case** (§2 `open(cid)`): picking a
+  conversation from the chat list resets `search.conv` as well as `days.conv` — those hits
+  were the old conversation's. The query text stays and is re-issued against the new cid when
+  the conversation scope is the one on screen. `jumpTo` never does this: there the user is
+  working through results.
 * **Only the owning request clears a loading flag** (§8 rule 5). Every stale-generation early
   return leaves `loading` / `loadingOlder` / `loadingNewer` alone; `open()` and `jumpTo()`
   reset them for the generation they start.
+* **Errors are per box** (§2 "When a request fails"). `stream.error`, `search.conv/.all.error`
+  and `days.conv/.all.error` are separate: a failed calendar load renders inside the calendar
+  (with a retry) and keeps the days it already had, so it can never read as "this conversation
+  has no days". A stale failure is ignored completely — it clears no flag and writes no error.
 
 ## Files
 
@@ -111,9 +137,11 @@ src/api.ts                    fetch client for the seven endpoints
 src/types.ts                  wire types, field names exactly as the server sends them
 src/dayKey.ts                 tz + dayStartHour -> YYYY-MM-DD, and HH:mm labels
 src/rows.ts                   messages -> [day divider, message, ...] rows with stable keys
+src/scrollGate.ts             §4 scroll-provenance gate: is a finger driving this scroll?
 src/components/HistoryList.tsx    the stream (§4 scrolling, §6 viewport, paging)
 src/components/SearchPanel.tsx    search bar, scope switch, hit rows
 src/components/CalendarModal.tsx  month grid; in "All chats" a day expands to its conversations
 src/components/ConversationPicker.tsx
-__tests__/                    47 Jest tests over the store, search/scope rules and dayKey
+__tests__/                    88 Jest tests: store, search/scope rules, §2 failures,
+                              the scroll-provenance gate and dayKey
 ```

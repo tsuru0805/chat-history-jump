@@ -71,12 +71,18 @@ export interface AllSearchState {
   error: string | null;
 }
 
-/** `days.conv` — tied to a cid, dropped on every conversation switch (§8 rule 3). */
+/**
+ * `days.conv` — tied to a cid, dropped on every conversation switch (§8 rule 3).
+ * `error` is the box's own (§2 "When a request fails", consequence 3): a failed calendar
+ * load must be visible *on the calendar*, never as a stream error and never as "this
+ * conversation has no days".
+ */
 export interface ConvDaysState {
   gen: number;
   cid: string | null;
   list: DayInfo[];
   loading: boolean;
+  error: string | null;
 }
 
 /** `days.all` — conversation-independent, survives every switch. */
@@ -84,6 +90,7 @@ export interface AllDaysState {
   gen: number;
   list: GlobalDayInfo[];
   loading: boolean;
+  error: string | null;
 }
 
 export interface HistoryState {
@@ -166,8 +173,8 @@ export function initialState(): HistoryState {
     scope: 'conversation',
     search: { conv: emptyConvSearch(0), all: emptyAllSearch(0) },
     days: {
-      conv: { gen: 0, cid: null, list: [], loading: false },
-      all: { gen: 0, list: [], loading: false },
+      conv: { gen: 0, cid: null, list: [], loading: false, error: null },
+      all: { gen: 0, list: [], loading: false, error: null },
     },
     tz: 'UTC',
     dayStartHour: 0,
@@ -323,7 +330,10 @@ export class HistoryStore {
       loadingOlder: false,
       loadingNewer: false,
     });
-    if (switching) this.onConversationSwitched(cid);
+    if (switching) {
+      this.onConversationSwitched(cid);
+      this.resetConvSearch(cid);
+    }
     try {
       const resp = await this.api.context(cid, { before: PAGE, after: 0 });
       if (g !== this.state.gen) return; // user already moved on
@@ -341,11 +351,49 @@ export class HistoryStore {
   }
 
   /**
-   * §8 rule 3: only the per-conversation calendar belonged to the old cid. `days.all` and
-   * both hit lists are conversation-independent and stay exactly as they are.
+   * §8 rule 3: the per-conversation calendar belonged to the old cid. `days.all` and
+   * `search.all` are conversation-independent and stay exactly as they are. Called by both
+   * `open()` and a cross-conversation `jumpTo()`.
    */
   private onConversationSwitched(cid: string): void {
-    this.setConvDays({ gen: this.state.days.conv.gen + 1, cid, list: [], loading: false });
+    this.setConvDays({
+      gen: this.state.days.conv.gen + 1,
+      cid,
+      list: [],
+      loading: false,
+      error: null,
+    });
+  }
+
+  /**
+   * §2: an **explicit** conversation switch (picked from the chat list) also resets
+   * `search.conv` — those hits and that `before_seq` were conversation A's. Only a `jumpTo`
+   * that happens to change conversation keeps both hit lists, because there the user is
+   * working through results (§8 rule 4).
+   *
+   * The query text stays (it is what the user typed) and is re-issued against the new cid
+   * when the box is non-empty **and** the conversation scope is the one on screen; if they
+   * are looking at global results, the box is simply empty until they search again.
+   * `search.all` is never touched here.
+   */
+  private resetConvSearch(cid: string): void {
+    const prev = this.state.search.conv;
+    const sg = prev.gen + 1;
+    if (this.debounce.conv) clearTimeout(this.debounce.conv);
+    this.debounce.conv = null;
+    this.setConvSearch({
+      gen: sg, // any in-flight request for the old cid is stale from here on
+      hits: [],
+      hasMore: false,
+      beforeSeq: null,
+      error: null,
+      cid, // the box belongs to the new conversation now
+      // the new generation owns `loading`; the stale request returns without touching it
+      loading: false,
+    });
+    if (prev.query.trim() !== '' && this.state.scope === 'conversation') {
+      void this.runSearchConv(cid, prev.query, sg);
+    }
   }
 
   // ---- §2 / §8 jumpTo ------------------------------------------------------------------
@@ -572,9 +620,17 @@ export class HistoryStore {
     this.setConvSearch({ loading: true });
     try {
       const resp = await this.api.search(cid, q, SEARCH_LIMIT);
-      // Stale (query changed, or the stream moved to another conversation): return without
-      // clearing `loading` — it belongs to whichever request is live now (§8 rule 5).
-      if (sg !== this.state.search.conv.gen || cid !== this.state.cid) return;
+      // Stale (the query changed): return without clearing `loading` — it belongs to
+      // whichever request is live now (§8 rule 5).
+      if (sg !== this.state.search.conv.gen) return;
+      // The stream jumped to another conversation while this was in flight. The hits are the
+      // old conversation's, so they are not shown — but this request is still the owner of
+      // `loading` (no generation bumped), and an owner that returns without clearing it
+      // strands the flag at `true` forever.
+      if (cid !== this.state.cid) {
+        this.setConvSearch({ loading: false });
+        return;
+      }
       this.setConvSearch({
         hits: resp.hits, // server order, never re-sorted
         hasMore: resp.has_more,
@@ -619,7 +675,11 @@ export class HistoryStore {
     this.setConvSearch({ loading: true });
     try {
       const resp = await this.api.search(cid, s.query, SEARCH_LIMIT, s.beforeSeq);
-      if (sg !== this.state.search.conv.gen || cid !== this.state.cid) return;
+      if (sg !== this.state.search.conv.gen) return; // stale: not our flag any more
+      if (cid !== this.state.cid) {
+        this.setConvSearch({ loading: false }); // still ours: drop the page, release the flag
+        return;
+      }
       this.setConvSearch({
         hits: [...this.state.search.conv.hits, ...resp.hits], // append in server order
         hasMore: resp.has_more,
@@ -663,30 +723,32 @@ export class HistoryStore {
     const cid = this.state.cid;
     if (cid == null) return;
     const dg = this.state.days.conv.gen + 1;
-    this.setConvDays({ gen: dg, cid, loading: true });
+    this.setConvDays({ gen: dg, cid, loading: true, error: null });
     try {
       const resp = await this.api.days(cid);
       // §8 rule 3: a slow /conversations/A/days must not paint A's dots on B's calendar
       if (dg !== this.state.days.conv.gen) return;
-      this.setConvDays({ list: resp.days, loading: false });
+      this.setConvDays({ list: resp.days, loading: false, error: null });
     } catch (e) {
+      // §2 "When a request fails": a stale failure is ignored completely — clearing `loading`
+      // or writing `error` here would stomp the request that owns the box now. The failure is
+      // this box's own: the list already loaded stays, and the stream never sees it (a failed
+      // calendar must not read as "this conversation has no days").
       if (dg !== this.state.days.conv.gen) return;
-      this.setConvDays({ loading: false });
-      this.set({ error: `days: ${errorMessage(e)}` });
+      this.setConvDays({ loading: false, error: `days: ${errorMessage(e)}` });
     }
   }
 
   private async loadDaysAll(): Promise<void> {
     const dg = this.state.days.all.gen + 1;
-    this.setAllDays({ gen: dg, loading: true });
+    this.setAllDays({ gen: dg, loading: true, error: null });
     try {
       const resp = await this.api.daysAll();
       if (dg !== this.state.days.all.gen) return;
-      this.setAllDays({ list: resp.days, loading: false });
+      this.setAllDays({ list: resp.days, loading: false, error: null });
     } catch (e) {
-      if (dg !== this.state.days.all.gen) return;
-      this.setAllDays({ loading: false });
-      this.set({ error: `days: ${errorMessage(e)}` });
+      if (dg !== this.state.days.all.gen) return; // stale failure: not our flag any more
+      this.setAllDays({ loading: false, error: `days: ${errorMessage(e)}` });
     }
   }
 }

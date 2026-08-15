@@ -11,11 +11,16 @@ import {
 import { timeLabel } from '../dayKey';
 import type { HistoryState, HistoryStore } from '../historyStore';
 import { buildRows, type Row, type RowIndex } from '../rows';
+import {
+  MOMENTUM_GRACE_MS,
+  ScrollGate,
+  type EdgeMetrics,
+  type PageIntent,
+  type PagingCaps,
+} from '../scrollGate';
 import { colors, radius } from '../theme';
 import type { Message } from '../types';
 
-// How close (in viewports) to an edge the user must scroll before we page.
-const EDGE_THRESHOLD_VIEWPORTS = 0.75;
 // Fixed heights so the loading rows appearing/disappearing never shift content.
 const EDGE_ROW_HEIGHT = 36;
 const MAX_SCROLL_TO_INDEX_RETRIES = 6;
@@ -38,12 +43,30 @@ export function HistoryList({ store, state }: Props) {
 
   const retries = useRef({ gen: -1, n: 0 });
 
+  // §4 "The scroll-provenance gate": one boolean, in a pure module (src/scrollGate.ts), that
+  // says whether the scrolling happening right now was started by a finger. Paging reads it;
+  // nothing else may.
+  const gate = useRef(new ScrollGate());
+  const grace = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearGrace = useCallback(() => {
+    if (grace.current) clearTimeout(grace.current);
+    grace.current = null;
+  }, []);
+  // Every programmatic scroll closes the gate *before* it starts (§4). Both callers below —
+  // the store's scroller and a fresh generation (open/jumpTo) — go through here.
+  const goProgrammatic = useCallback(() => {
+    clearGrace();
+    gate.current.programmatic();
+  }, [clearGrace]);
+  useEffect(() => clearGrace, [clearGrace]);
+
   // §4 / §6: the one platform-specific call. 'bottom' -> scrollToEnd; 'top'/'center' ->
   // scrollToIndex with viewPosition. Idempotent; the store calls it as often as it likes.
   useEffect(() => {
     store.setScroller((seq, mode) => {
       const list = listRef.current;
       if (!list) return;
+      goProgrammatic();
       if (mode === 'bottom') {
         list.scrollToEnd({ animated: false });
         return;
@@ -56,7 +79,13 @@ export function HistoryList({ store, state }: Props) {
       list.scrollToIndex({ index, viewPosition: mode === 'center' ? 0.5 : 0, animated: false });
     });
     return () => store.setScroller(null);
-  }, [store]);
+  }, [store, goProgrammatic]);
+
+  // A new generation is an open()/jumpTo(): whatever gesture was in flight belongs to the
+  // list we just threw away, and the landing scroll that follows is ours (§4).
+  useEffect(() => {
+    goProgrammatic();
+  }, [state.gen, goProgrammatic]);
 
   const onLayoutChanged = useCallback(() => store.onLayoutChanged(), [store]);
 
@@ -68,6 +97,7 @@ export function HistoryList({ store, state }: Props) {
       if (retries.current.gen !== gen) retries.current = { gen, n: 0 };
       if (retries.current.n >= MAX_SCROLL_TO_INDEX_RETRIES) return;
       retries.current.n += 1;
+      goProgrammatic(); // still our own scrolling, even though it is a recovery step
       listRef.current?.scrollToOffset({
         offset: Math.max(0, info.averageItemLength * info.index),
         animated: false,
@@ -76,55 +106,66 @@ export function HistoryList({ store, state }: Props) {
         if (store.getState().pendingAnchor) store.onLayoutChanged();
       }, 60);
     },
-    [store],
+    [store, goProgrammatic],
   );
 
-  // Paging is driven by a *user gesture* only.
-  //
-  // The gate is `onScrollBeginDrag` — a real finger on the list — and nothing else. On iOS a
-  // programmatic `scrollToEnd` / `scrollToIndex` emits onMomentumScrollBegin/End just like a
-  // flick does, so treating momentum as "the user scrolled" makes the landing loop page
-  // itself: the first scroll of a fresh open fires momentum-end at offset 0, loadOlder
-  // releases the pending anchor (docs §4 rule 3), 40 older rows are prepended and the stream
-  // opens in the middle of the archive instead of at the newest row.
-  const userDragging = useRef(false);
-  const checkEdges = useCallback(
-    (e: NativeScrollEvent) => {
-      const { contentOffset, contentSize, layoutMeasurement } = e;
-      const threshold = layoutMeasurement.height * EDGE_THRESHOLD_VIEWPORTS;
-      if (contentOffset.y <= threshold) void store.loadOlder();
-      const fromEnd = contentSize.height - layoutMeasurement.height - contentOffset.y;
-      if (fromEnd <= threshold) void store.loadNewer();
+  // Paging is driven by a *user gesture* only — the decision itself lives in ScrollGate, the
+  // view just feeds it callbacks and executes what it returns.
+  const caps = useCallback((): PagingCaps => {
+    const s = store.getState();
+    return {
+      hasMoreBefore: s.hasMoreBefore,
+      hasMoreAfter: s.hasMoreAfter,
+      loadingOlder: s.loadingOlder,
+      loadingNewer: s.loadingNewer,
+    };
+  }, [store]);
+  const page = useCallback(
+    (intent: PageIntent) => {
+      if (intent.older) void store.loadOlder();
+      if (intent.newer) void store.loadNewer();
     },
     [store],
   );
   const onScrollBeginDrag = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      userDragging.current = true;
-      checkEdges(e.nativeEvent);
+      clearGrace();
+      page(gate.current.dragBegin(metricsOf(e.nativeEvent), caps()));
     },
-    [checkEdges],
+    [caps, clearGrace, page],
   );
   const onScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      if (userDragging.current) checkEdges(e.nativeEvent);
+      page(gate.current.scroll(metricsOf(e.nativeEvent), caps()));
     },
-    [checkEdges],
+    [caps, page],
   );
   const onScrollEndDrag = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      // the finger left the glass; momentum (if any) still belongs to this gesture
-      checkEdges(e.nativeEvent);
+      // The finger left the glass. A drag that stops dead ends the gesture here (the bug this
+      // replaced: the flag was only ever cleared by momentum, so a slow drag left it `true`
+      // and the next programmatic scroll paged). A flick keeps provenance for its own coast.
+      clearGrace();
+      page(gate.current.dragEnd(metricsOf(e.nativeEvent), caps(), e.nativeEvent.velocity));
+      if (gate.current.awaitingMomentum) {
+        grace.current = setTimeout(() => {
+          grace.current = null;
+          gate.current.momentumGraceExpired(); // the coast never came: close the gate anyway
+        }, MOMENTUM_GRACE_MS);
+      }
     },
-    [checkEdges],
+    [caps, clearGrace, page],
   );
+  const onMomentumScrollBegin = useCallback(() => {
+    clearGrace();
+    gate.current.momentumBegin(); // confirms a coast; cannot open the gate on its own
+  }, [clearGrace]);
   const onMomentumScrollEnd = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      if (!userDragging.current) return; // programmatic scroll: not a page request
-      userDragging.current = false;
-      checkEdges(e.nativeEvent);
+      clearGrace();
+      page(gate.current.momentumEnd(metricsOf(e.nativeEvent), caps()));
     },
-    [checkEdges],
+    [caps, clearGrace, page],
   );
 
   const flashSeq = flash?.seq ?? null;
@@ -163,6 +204,7 @@ export function HistoryList({ store, state }: Props) {
         onScrollToIndexFailed={onScrollToIndexFailed}
         onScrollBeginDrag={onScrollBeginDrag}
         onScrollEndDrag={onScrollEndDrag}
+        onMomentumScrollBegin={onMomentumScrollBegin}
         onMomentumScrollEnd={onMomentumScrollEnd}
         onScroll={onScroll}
         scrollEventThrottle={32}
@@ -190,6 +232,12 @@ export function HistoryList({ store, state }: Props) {
 }
 
 const keyExtractor = (row: Row) => row.key;
+
+const metricsOf = (e: NativeScrollEvent): EdgeMetrics => ({
+  offsetY: e.contentOffset.y,
+  contentHeight: e.contentSize.height,
+  viewportHeight: e.layoutMeasurement.height,
+});
 
 const DayDivider = memo(function DayDivider({ label }: { label: string }) {
   return (

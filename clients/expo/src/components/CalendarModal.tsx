@@ -18,6 +18,12 @@ interface Props {
   /** scope === 'all' */
   globalDays: GlobalDayInfo[];
   loading: boolean;
+  /**
+   * The failure of *this* box (docs §2 "When a request fails"): shown here, with a retry,
+   * so a calendar that could not load never reads as "this conversation has no days".
+   */
+  error?: string | null;
+  onRetry?: () => void;
   onClose: () => void;
   /** conversation scope: jumpTo(cid, day.first_seq, 'top') */
   onPickDay: (day: DayInfo) => void;
@@ -62,6 +68,8 @@ export function CalendarModal({
   days,
   globalDays,
   loading,
+  error,
+  onRetry,
   onClose,
   onPickDay,
   onPickConversationDay,
@@ -189,9 +197,25 @@ export function CalendarModal({
             </View>
           )}
 
+          {error && (
+            <View style={styles.errorRow} testID="cal-error">
+              <Text style={styles.errorText} numberOfLines={2}>
+                {error}
+              </Text>
+              {onRetry && (
+                <Pressable onPress={onRetry} hitSlop={8} testID="cal-retry">
+                  {/* retry is the user's job — never an automatic loop (docs §2) */}
+                  <Text style={styles.retryText}>Retry</Text>
+                </Pressable>
+              )}
+            </View>
+          )}
+
           <View style={styles.footer}>
             {loading ? (
               <ActivityIndicator size="small" color={colors.muted} />
+            ) : error && dayKeys.length === 0 ? (
+              <Text style={styles.footText}>Could not load the calendar</Text>
             ) : dayKeys.length === 0 ? (
               <Text style={styles.footText}>No days with messages</Text>
             ) : (
@@ -277,4 +301,16 @@ const styles = StyleSheet.create({
   convMeta: { fontSize: 11, color: colors.muted },
   footer: { alignItems: 'center', paddingTop: 4, minHeight: 20 },
   footText: { color: colors.muted, fontSize: 12 },
+  errorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    backgroundColor: colors.dangerSoft,
+    borderRadius: radius - 4,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+  },
+  errorText: { color: colors.danger, fontSize: 12, flexShrink: 1 },
+  retryText: { color: colors.accent, fontSize: 13, fontWeight: '600' },
 });

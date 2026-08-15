@@ -173,6 +173,9 @@ function Screen() {
         days={state.days.conv.list}
         globalDays={state.days.all.list}
         loading={state.scope === 'all' ? state.days.all.loading : state.days.conv.loading}
+        // §2: errors are per box — a failed calendar is shown (and retried) on the calendar
+        error={state.scope === 'all' ? state.days.all.error : state.days.conv.error}
+        onRetry={() => void store.loadDays()}
         onClose={() => setCalendarOpen(false)}
         onPickDay={onPickDay}
         onPickConversationDay={onPickConversationDay}
