@@ -6,12 +6,18 @@ or across all of them.
 
 ## Run it
 
+One terminal — the demo server (paths are from the repository root, see [`../../README.md`](../../README.md)):
+
 ```bash
-# the demo server, from the repo root (see ../../README.md)
-cd ../../server && pip install -e ".[dev]"
+cd server
+pip install -e ".[dev]"
 python -m chat_history_jump seed  --db demo.db --tz Asia/Tokyo
 python -m chat_history_jump serve --db demo.db --tz Asia/Tokyo --day-start-hour 4
+```
 
+Another terminal — this client (also from the repository root):
+
+```bash
 cd clients/expo
 npm install
 npm start              # Metro on port 8082, then press `i`

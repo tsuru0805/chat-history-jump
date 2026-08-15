@@ -94,10 +94,9 @@ export default function App() {
   // so the position threshold is only consulted when the gate says a real gesture is behind
   // it. Nothing else may call this — in particular not the settle step, which positions the
   // list and nothing else (a landing at the top *is* near the top).
-  const onScroll = useCallback(() => {
+  const evaluatePaging = useCallback(() => {
     const el = listRef.current
     if (!el) return
-    gate.noteScroll() // keep the flag alive while the user's own scrolling still arrives
     gate.maybePage(
       { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight },
       {
@@ -106,6 +105,25 @@ export default function App() {
       },
     )
   }, [gate, store])
+
+  const onScroll = useCallback(() => {
+    gate.noteScroll() // keep the flag alive while the user's own scrolling still arrives
+    evaluatePaging()
+  }, [gate, evaluatePaging])
+
+  // A gesture that starts while the list is ALREADY clamped at an edge produces no `scroll`
+  // event at all (there is nowhere left to scroll), so evaluating only from `onScroll` would
+  // leave the user pulling at the top with nothing happening. Evaluate at gesture start too —
+  // the gate has just been armed, so this is a genuine user-driven check, not our own scroll.
+  const onGestureStart = useCallback(() => {
+    gate.gestureStart()
+    evaluatePaging()
+  }, [gate, evaluatePaging])
+
+  const onWheel = useCallback(() => {
+    gate.wheel()
+    evaluatePaging()
+  }, [gate, evaluatePaging])
 
   // Gesture end can happen anywhere (the pointer leaves the list while dragging the
   // scrollbar), so those listeners live on the window — and so does `keydown`: the keys that
@@ -116,6 +134,7 @@ export default function App() {
     const end = () => gate.gestureEnd()
     const key = (e: KeyboardEvent) => {
       gate.keydown(e.key, e.target as KeyTarget | null)
+      evaluatePaging() // same reason as onGestureStart: at a clamped edge no `scroll` follows
     }
     window.addEventListener('pointerup', end)
     window.addEventListener('pointercancel', end)
@@ -129,7 +148,7 @@ export default function App() {
       window.removeEventListener('touchcancel', end)
       window.removeEventListener('keydown', key)
     }
-  }, [gate])
+  }, [gate, evaluatePaging])
 
   // Calendar: load days when it opens, and again when the conversation or the scope changes
   // while it is open. In 'all' scope the calendar is conversation-independent.
@@ -301,9 +320,9 @@ export default function App() {
           ref={listRef}
           onScroll={onScroll}
           // §4: the only three things that mean "the user is driving" on the web.
-          onPointerDown={() => gate.gestureStart()}
-          onTouchStart={() => gate.gestureStart()}
-          onWheel={() => gate.wheel()}
+          onPointerDown={onGestureStart}
+          onTouchStart={onGestureStart}
+          onWheel={onWheel}
         >
           <div className="stream-content" ref={contentRef}>
             {state.loadingStream && state.messages.length === 0 && (

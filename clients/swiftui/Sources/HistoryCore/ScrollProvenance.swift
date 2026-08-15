@@ -20,6 +20,13 @@ public struct ScrollProvenance: Equatable, Sendable {
         case dragBegan
         /// The gesture ended and nothing is coasting.
         case dragEnded
+        /// The gesture ended fast enough that the list will coast (a flick). The gate stays
+        /// open so the momentum that *the user* caused can still page — but only until
+        /// `momentumEnded` (or the caller's grace timeout) says the coast is over. Without
+        /// this, a flick to the top on a platform with no momentum callback (iOS 17's
+        /// drag-only path) silently cannot page, which is a behaviour split with the other
+        /// clients.
+        case dragEndedCoasting
         /// The coast that gesture caused started (iOS deceleration).
         case momentumBegan
         /// …and is over.
@@ -36,7 +43,7 @@ public struct ScrollProvenance: Equatable, Sendable {
 
     public mutating func handle(_ event: Event) {
         switch event {
-        case .dragBegan, .momentumBegan:
+        case .dragBegan, .momentumBegan, .dragEndedCoasting:
             userDriving = true
         case .dragEnded, .momentumEnded, .programmaticScroll:
             // Clear on *both* endings: a drag that stops dead never decelerates, and a flag

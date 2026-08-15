@@ -147,6 +147,7 @@ public final class HistoryStore {
     /// §4 "the scroll-provenance gate". Not observed: it changes many times per gesture and
     /// nothing renders from it — the view asks `pagingDecision(...)` at the moment it matters.
     @ObservationIgnored private var provenance = ScrollProvenance()
+    @ObservationIgnored private var momentumGraceTask: Task<Void, Never>?
 
     @ObservationIgnored private let api: HistoryAPI
     @ObservationIgnored private let scheduler: WorkScheduler
@@ -186,12 +187,36 @@ public final class HistoryStore {
     /// tests and diagnostics; the view never branches on it directly.
     public var userDriving: Bool { provenance.userDriving }
 
+    /// The iOS 17 fallback for "momentum ended": nothing reports the end of a coast, so close
+    /// the gate on a timer instead. On iOS 18+ the scroll-phase API delivers `.idle` first and
+    /// this task is cancelled by the next event.
+    private func startMomentumGrace() {
+        momentumGraceTask?.cancel()
+        momentumGraceTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.momentumGrace)
+            guard !Task.isCancelled, let self else { return }
+            self.provenance.handle(.momentumEnded)
+        }
+    }
+
     /// The view feeds gesture / scroll-phase events in here. Programmatic scrolls the store
     /// performs itself (`open`, `jumpTo`, the settle correction) clear the flag on their own;
     /// a programmatic scroll the *view* performs (the re-anchor after a prepend) reports
     /// `.programmaticScroll` through this method.
+    /// How long the gate stays open after a flick when the platform never reports the coast
+    /// (iOS 17: no scroll-phase API). Long enough for deceleration to reach an edge, short
+    /// enough that a later programmatic scroll cannot sneak through — and every programmatic
+    /// scroll closes the gate explicitly anyway.
+    static let momentumGrace: Duration = .milliseconds(600)
+
     public func noteScroll(_ event: ScrollProvenance.Event) {
         provenance.handle(event)
+        if case .dragEndedCoasting = event {
+            startMomentumGrace()
+        } else {
+            momentumGraceTask?.cancel()
+            momentumGraceTask = nil
+        }
     }
 
     /// §4 `maybePage()`: the decision, so the view contains no part of the rule. Everything it

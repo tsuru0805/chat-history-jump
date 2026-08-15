@@ -218,8 +218,10 @@ struct HistoryStreamView: View {
 ///   caused and must keep paging, `.idle` ends it, and `.animating` is *our* scroll — the one
 ///   case a momentum-only heuristic gets exactly wrong (pitfall #21).
 ///
-/// On iOS 17 the flag is cleared when the finger lifts, so a flick's momentum does not page;
-/// the user reaching an edge and dragging again does. That is the safe direction to degrade in.
+/// On iOS 17 there is no coast callback, so `onEnded` reads the gesture's own velocity: a flick
+/// reports `.dragEndedCoasting`, which keeps the gate open for `HistoryStore.momentumGrace`
+/// (the store closes it on a timer, and any programmatic scroll closes it immediately). A drag
+/// that stops dead reports `.dragEnded` and closes it at once.
 private struct ScrollProvenanceGate: ViewModifier {
     let store: HistoryStore
     /// Re-run the paging decision after an event that may have opened the gate.
@@ -232,7 +234,15 @@ private struct ScrollProvenanceGate: ViewModifier {
                     store.noteScroll(.dragBegan)
                     recheck()          // the sentinel may already be on screen
                 }
-                .onEnded { _ in store.noteScroll(.dragEnded) }
+                .onEnded { value in
+                    // A flick keeps coasting after the finger lifts, and on iOS 17 nothing
+                    // reports that coast — so tell the gate to stay open (bounded by the
+                    // store's grace timeout) instead of closing on finger-up, which would
+                    // make a flick to the top unable to page at all.
+                    let coasting = abs(value.velocity.height) > 50
+                    store.noteScroll(coasting ? .dragEndedCoasting : .dragEnded)
+                    recheck()
+                }
         )
         if #available(iOS 18.0, *) {
             return AnyView(dragged.onScrollPhaseChange { _, phase in

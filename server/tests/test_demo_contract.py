@@ -70,6 +70,12 @@ def test_context_example(demo: HistoryService):
     assert ctx.has_more_before is True and ctx.has_more_after is False
 
 
+def test_search_example_archived_flags(demo: HistoryService):
+    """the per-conversation example prints archived=false / archived=true — pin both."""
+    a, b = demo.search("demo", "lighthouse 🌊", limit=2).hits
+    assert (a.archived, b.archived) == (False, True)
+
+
 def test_days_example(demo: HistoryService):
     days = demo.days("demo")
     assert [(d.day, d.count, d.first_seq) for d in days[:2]] == [
@@ -81,9 +87,17 @@ def test_days_example(demo: HistoryService):
 def test_global_search_example(demo: HistoryService):
     res = demo.search_all("bakery", limit=2)
     a, b = res.hits
-    assert (a.conversation_id, a.seq, a.id, a.role, a.created_at) == ("demo", 381, 371, "assistant", 1786740300.0)
+    # every field docs/api.md prints for BOTH hits, `archived` included
+    assert (a.conversation_id, a.seq, a.id, a.role, a.created_at, a.archived) == (
+        "demo", 381, 371, "assistant", 1786740300.0, False,
+    )
     assert (a.snippet_before, a.snippet_match, a.snippet_after) == ("The ", "bakery", " is called Two Ovens. You like")
-    assert (b.conversation_id, b.seq, b.id, b.role, b.created_at) == ("demo", 380, 370, "user", 1786739940.0)
+    assert (b.conversation_id, b.seq, b.id, b.role, b.created_at, b.archived) == (
+        "demo", 380, 370, "user", 1786739940.0, False,
+    )
+    assert (b.snippet_before, b.snippet_match, b.snippet_after) == (
+        "p forgetting the name of that ", "bakery", " near the station",
+    )
     assert res.has_more is True and res.next_cursor == "1786739940.0:370"
 
 

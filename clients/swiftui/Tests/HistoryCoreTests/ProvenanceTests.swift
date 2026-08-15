@@ -10,7 +10,7 @@ final class ProvenanceTests: XCTestCase {
     /// The list as it looks right after a landing at the top of a long conversation: an edge
     /// sentinel on screen, more to load, nothing in flight. Every "must not page" case below
     /// uses exactly this — a landing at the top *is* near the top.
-    private let atTopEdge = StreamEdges(topVisible: true, hasMessages: true,
+    let atTopEdge = StreamEdges(topVisible: true, hasMessages: true,
                                         hasMoreBefore: true, hasMoreAfter: true)
 
     // MARK: the value type
@@ -169,5 +169,41 @@ final class ProvenanceTests: XCTestCase {
         if decision.loadOlder { await store.loadOlder() }
         XCTAssertEqual(api.contextCalls.count, 2)
         XCTAssertEqual(store.messages.map(\.seq), [3, 4, 5, 6, 7, 8, 9, 10])
+    }
+}
+
+// MARK: - flick coasting (iOS 17 has no momentum callback; see HistoryStore.momentumGrace)
+
+extension ProvenanceTests {
+    func testAFlickKeepsTheGateOpenAfterTheFingerLifts() {
+        var p = ScrollProvenance()
+        p.handle(.dragBegan)
+        p.handle(.dragEndedCoasting)
+        XCTAssertTrue(p.userDriving, "a coast the user caused must still be able to page")
+        XCTAssertTrue(p.decide(atTopEdge).loadOlder)
+    }
+
+    func testTheCoastEndsTheGate() {
+        var p = ScrollProvenance()
+        p.handle(.dragBegan)
+        p.handle(.dragEndedCoasting)
+        p.handle(.momentumEnded)          // scroll-phase .idle, or the store's grace timeout
+        XCTAssertFalse(p.userDriving)
+        XCTAssertFalse(p.decide(atTopEdge).loadOlder)
+    }
+
+    func testADragThatStopsDeadClosesTheGateImmediately() {
+        var p = ScrollProvenance()
+        p.handle(.dragBegan)
+        p.handle(.dragEnded)
+        XCTAssertFalse(p.userDriving)
+    }
+
+    func testOurOwnScrollClosesTheGateEvenMidCoast() {
+        var p = ScrollProvenance()
+        p.handle(.dragBegan)
+        p.handle(.dragEndedCoasting)
+        p.handle(.programmaticScroll)
+        XCTAssertFalse(p.userDriving, "a landing during a coast must not be treated as the user")
     }
 }
