@@ -14,8 +14,19 @@ function safeTz(tz: string): string {
   }
 }
 
+const pad = (n: number, w = 2) => String(n).padStart(w, '0')
+
 /**
- * dayKey(created_at) = date( (created_at - dayStartHour*3600) in tz )  — docs §7.
+ * docs §7:
+ *
+ *     local  = created_at converted to tz          -- convert FIRST
+ *     dayKey = date( local - dayStartHour hours of WALL CLOCK )
+ *
+ * Subtracting `dayStartHour * 3600` from the epoch before converting is wrong on DST days
+ * (they are 23 or 25 hours long) — that is the same trap as server-side pitfall #5. So we
+ * read the wall clock in `tz` and move the *calendar date* back one day when the local hour
+ * is before the day start; that is exactly a wall-clock shift, with no epoch arithmetic.
+ *
  * Returns YYYY-MM-DD, the same string shape the server puts in /days.
  */
 export function dayKey(createdAt: number, tz: string, dayStartHour: number): string {
@@ -27,13 +38,22 @@ export function dayKey(createdAt: number, tz: string, dayStartHour: number): str
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
+      hour: '2-digit',
+      hourCycle: 'h23', // 00..23, never "24"
     })
     dayFormatters.set(z, fmt)
   }
-  const shiftedMs = (createdAt - dayStartHour * 3600) * 1000
-  const parts = fmt.formatToParts(new Date(shiftedMs))
-  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '00'
-  return `${get('year')}-${get('month')}-${get('day')}`
+  const parts = fmt.formatToParts(new Date(createdAt * 1000))
+  const get = (t: Intl.DateTimeFormatPartTypes) => Number(parts.find((p) => p.type === t)?.value ?? '0')
+  const y = get('year')
+  const m = get('month')
+  const d = get('day')
+  const h = get('hour')
+  if (h >= dayStartHour) return `${pad(y, 4)}-${pad(m)}-${pad(d)}`
+  // Before the day start → the previous calendar day. Date.UTC normalises month/year rollover;
+  // no time zone is involved, it is pure calendar arithmetic on the local date.
+  const prev = new Date(Date.UTC(y, m - 1, d - 1))
+  return `${pad(prev.getUTCFullYear(), 4)}-${pad(prev.getUTCMonth() + 1)}-${pad(prev.getUTCDate())}`
 }
 
 /**
@@ -69,7 +89,7 @@ export function timeLabel(createdAt: number, tz: string): string {
       timeZone: z,
       hour: '2-digit',
       minute: '2-digit',
-      hour12: false,
+      hourCycle: 'h23',
     })
     timeFormatters.set(z, fmt)
   }

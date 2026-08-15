@@ -83,7 +83,7 @@ function fakeApi(corpus = makeCorpus()) {
     return d.promise
   }
   const api: Api = {
-    health: async () => ({ ok: true, tz: 'Asia/Tokyo', day_start_hour: 4 }),
+    health: async () => ({ ok: true, tz: 'Asia/Tokyo', day_start_hour: 4, prefilter: 'like' }),
     conversations: async () => [
       { conversation_id: 'a', count: corpus.length, first_at: 0, last_at: 1 },
       { conversation_id: 'b', count: 6, first_at: 0, last_at: 1 },
@@ -289,7 +289,7 @@ describe('HistoryStore', () => {
     expect(seqs(store2)[0]).toBe(1)
   })
 
-  it('paging releases the pending anchor at entry, and a stale-gen page is dropped but the flag resets', async () => {
+  it('paging releases the pending anchor at entry; a stale-gen page is dropped, jumpTo owns the flag', async () => {
     const f = fakeApi()
     const p = fakePlatform()
     const store = new HistoryStore(f.api, p.platform)
@@ -307,13 +307,37 @@ describe('HistoryStore', () => {
     expect(p.scrolls.length).toBe(before)
     // user jumps elsewhere while the page is still in flight
     const j = store.jumpHere(100, 'center')
+    expect(store.getState().loadingOlder).toBe(false) // the new generation resets its own flags
     await f.answer(f.last())
     await j
     const afterJump = seqs(store)
     await f.answer(call) // stale page arrives
     await lo
     expect(seqs(store)).toEqual(afterJump) // not merged
-    expect(store.getState().loadingOlder).toBe(false) // guard reset even though dropped
+    expect(store.getState().loadingOlder).toBe(false)
+  })
+
+  it('§8 rule 5: a stale page must not clear the live generation\'s loadingOlder', async () => {
+    const f = fakeApi()
+    const store = new HistoryStore(f.api, fakePlatform().platform)
+    const o = store.open('a')
+    await f.answer()
+    await o
+    const staleCall = (void store.loadOlder(), f.last()) // gen 1 page in flight
+    expect(store.getState().loadingOlder).toBe(true)
+    const j = store.jumpHere(120, 'center') // gen 2 resets the flag
+    await f.answer(f.last())
+    await j
+    void store.loadOlder() // gen 2 page in flight — this one owns the flag now
+    const liveCall = f.last()
+    expect(store.getState().loadingOlder).toBe(true)
+    await f.answer(staleCall) // the dead request answers…
+    expect(store.getState().loadingOlder).toBe(true) // …and must not unlock the live one
+    const n = f.calls.length
+    void store.loadOlder() // still guarded: no second page on the same cursor
+    expect(f.calls.length).toBe(n)
+    await f.answer(liveCall)
+    expect(store.getState().loadingOlder).toBe(false) // only the owner clears it
   })
 
   it('loadNewer merges at the end (symmetric)', async () => {
@@ -427,6 +451,28 @@ describe('HistoryStore', () => {
     expect(store.getState().search.loading).toBe(true)
   })
 
+  it('search: every query change resets hits + cursor + hasMore (no paging the new query with the old cursor)', async () => {
+    const f = fakeApi()
+    const store = new HistoryStore(f.api, fakePlatform().platform)
+    const o = store.open('a')
+    await f.answer()
+    await o
+    store.setQuery('ab')
+    vi.advanceTimersByTime(DEBOUNCE_MS)
+    f.last('search').d.resolve({ hits: [hit(9), hit(7)], has_more: true, next_before_seq: 7 } as never)
+    await flush()
+    expect(store.getState().search.beforeSeq).toBe(7)
+
+    store.setQuery('abc') // the old page belongs to another query
+    const s = store.getState().search
+    expect(s.hits).toEqual([])
+    expect(s.beforeSeq).toBeNull()
+    expect(s.hasMore).toBe(false)
+    const n = f.calls.length
+    void store.loadMoreHits() // nothing to page: hasMore/cursor were reset
+    expect(f.calls.length).toBe(n)
+  })
+
   it('search: a response for a superseded query is dropped; the newer one lands', async () => {
     const f = fakeApi()
     const store = new HistoryStore(f.api, fakePlatform().platform)
@@ -517,27 +563,27 @@ describe('HistoryStore §8 (more than one conversation)', () => {
     return { f, p, store }
   }
 
-  it('scope switch resets hits + cursor + generation and re-runs the query on the other endpoint', async () => {
+  it('scope switch: the box being shown is reset and re-run on its own endpoint; the two never share a cursor', async () => {
     const { f, store } = await opened()
     store.setQuery('ab')
     vi.advanceTimersByTime(DEBOUNCE_MS)
     f.last('search').d.resolve({ hits: [hit(9)], has_more: true, next_before_seq: 9 } as never)
     await flush()
     expect(store.getState().search.hits.length).toBe(1)
-    expect(store.getState().search.cursor).toBe(9)
+    expect(store.getState().search.beforeSeq).toBe(9) // int cursor lives in search.conv
 
     store.setScope('all')
     const s = store.getState()
     expect(s.scope).toBe('all')
-    expect(s.search.hits).toEqual([]) // both searches reset (rule 2)
-    expect(s.search.cursor).toBeNull()
-    expect(s.searchAll.hits).toEqual([])
-    expect(s.searchAll.cursor).toBeNull()
-    expect(s.searchAll.query).toBe('ab') // the typed text survives
+    expect(s.searchAll.hits).toEqual([]) // the newly shown box starts clean…
+    expect(s.searchAll.cursor).toBeNull() // …with its own (string) cursor field
+    expect(s.searchAll.query).toBe('ab') // the typed text carries over
+    expect(s.search.beforeSeq).toBe(9) // the other box is independent, not copied/cleared
     // re-run immediately on the *global* endpoint, no debounce (nothing was typed)
     const call = f.last()
     expect(call.kind).toBe('searchAll')
     expect(call.params).toEqual({ q: 'ab', limit: 20 })
+    expect(call.params.before_seq).toBeUndefined() // never a seq on the global endpoint
     call.d.resolve({
       hits: [hit(1, 'trip-planning'), hit(382, 'demo')],
       has_more: true,
@@ -549,7 +595,7 @@ describe('HistoryStore §8 (more than one conversation)', () => {
       'demo',
     ])
     expect(store.getState().searchAll.cursor).toBe('1786435200.0:660')
-    expect(store.getState().search.hits).toEqual([]) // the other scope stays empty
+    expect(store.getState().search.hits.map((h) => h.seq)).toEqual([9]) // untouched
   })
 
   it('the cursor type follows the scope: global paging sends the opaque cursor, never before_seq', async () => {
@@ -572,37 +618,50 @@ describe('HistoryStore §8 (more than one conversation)', () => {
     expect(second.params.before_seq).toBeUndefined()
     void store.loadMoreHits() // guarded while loading
     expect(f.of('searchAll').length).toBe(2)
-    second.d.resolve({ hits: [hit(3, 'side-notes')], has_more: false, next_cursor: null } as never)
+    // §8 rule 1: page 2 is appended exactly as the server ordered it — same created_at,
+    // ids in the server's (created_at, id) tie-break order. A client-side sort would shuffle it.
+    const same = (seq: number, cid: string, id: number) => ({ ...hit(seq, cid), id, created_at: 1_786_000_000 })
+    second.d.resolve({
+      hits: [same(3, 'side-notes', 30), same(9, 'demo', 12), same(2, 'recipes', 41)],
+      has_more: false,
+      next_cursor: null,
+    } as never)
     await lm
-    expect(store.getState().searchAll.hits.map((h) => h.seq)).toEqual([5, 1, 3])
+    expect(store.getState().searchAll.hits.map((h) => h.id)).toEqual([5, 1, 30, 12, 41])
+    expect(store.getState().searchAll.hits.map((h) => h.conversation_id)).toEqual([
+      'demo', 'recipes', 'side-notes', 'demo', 'recipes',
+    ])
     expect(store.getState().searchAll.hasMore).toBe(false)
     expect(f.of('search').length).toBe(0) // the per-conversation endpoint was never touched
   })
 
-  it('a global search response that arrives after a scope switch is dropped', async () => {
+  it('a global response that arrives after the user switched scope away and back is dropped', async () => {
     const { f, store } = await opened()
     store.setScope('all')
     store.setQuery('ab')
     vi.advanceTimersByTime(DEBOUNCE_MS)
-    const globalCall = f.last('searchAll')
-    store.setScope('conversation') // bumps both generations
+    const stale = f.last('searchAll')
+    store.setScope('conversation') // shows the other box; global request is now orphaned
     const convCall = f.last('search') // re-run on the per-conversation endpoint
     expect(convCall.params).toEqual({ q: 'ab', limit: 20 })
     convCall.d.resolve({ hits: [hit(11)], has_more: false, next_before_seq: null } as never)
     await flush()
-    globalCall.d.resolve({
-      hits: [hit(99, 'demo'), hit(98, 'recipes')],
-      has_more: true,
-      next_cursor: 'zz',
-    } as never)
+    store.setScope('all') // bumps search.all.gen and re-issues
+    const live = f.last('searchAll')
+    expect(live).not.toBe(stale)
+    stale.d.resolve({ hits: [hit(99, 'demo')], has_more: true, next_cursor: 'zz' } as never)
     await flush()
-    const s = store.getState()
-    expect(s.searchAll.hits).toEqual([]) // stale global answer dropped on the floor
-    expect(s.searchAll.cursor).toBeNull()
-    expect(s.search.hits.map((h) => h.seq)).toEqual([11])
+    expect(store.getState().searchAll.hits).toEqual([]) // stale answer dropped on the floor
+    expect(store.getState().searchAll.cursor).toBeNull()
+    expect(store.getState().searchAll.loading).toBe(true) // §8 rule 5: still the live request's
+    live.d.resolve({ hits: [hit(42, 'recipes')], has_more: false, next_cursor: null } as never)
+    await flush()
+    expect(store.getState().searchAll.hits.map((h) => h.seq)).toEqual([42])
+    expect(store.getState().searchAll.loading).toBe(false)
+    expect(store.getState().search.hits.map((h) => h.seq)).toEqual([11]) // its own box, untouched
   })
 
-  it('a per-conversation search response that arrives after a scope switch is dropped', async () => {
+  it('a per-conversation answer that lands while "all chats" is shown goes to its own box only', async () => {
     const { f, store } = await opened()
     store.setQuery('ab')
     vi.advanceTimersByTime(DEBOUNCE_MS)
@@ -611,14 +670,21 @@ describe('HistoryStore §8 (more than one conversation)', () => {
     const globalCall = f.last('searchAll')
     convCall.d.resolve({ hits: [hit(7)], has_more: true, next_before_seq: 7 } as never)
     await flush()
-    expect(store.getState().search.hits).toEqual([])
+    // it belongs to search.conv (not displayed) and can never reach the global box
+    expect(store.getState().searchAll.hits).toEqual([])
+    expect(store.getState().searchAll.cursor).toBeNull()
     globalCall.d.resolve({ hits: [hit(7, 'demo')], has_more: false, next_cursor: null } as never)
     await flush()
     expect(store.getState().searchAll.hits.map((h) => h.conversation_id)).toEqual(['demo'])
   })
 
-  it('jumpTo another conversation: switches cid, bumps gen, drops the per-conversation day list', async () => {
+  it('jumpTo another conversation: switches cid, bumps gen, drops only days.conv (hit lists stay)', async () => {
     const { f, store } = await opened()
+    store.setQuery('ab') // a per-conversation hit list the user is walking
+    vi.advanceTimersByTime(DEBOUNCE_MS)
+    f.last('search').d.resolve({ hits: [hit(9)], has_more: true, next_before_seq: 9 } as never)
+    await flush()
+    const convHits = store.getState().search.hits
     const d = store.loadDays()
     const daysCall = f.last('days')
     expect(daysCall.cid).toBe('a')
@@ -632,6 +698,9 @@ describe('HistoryStore §8 (more than one conversation)', () => {
     expect(s1.cid).toBe('b')
     expect(s1.gen).toBe(genBefore + 1) // one bump covers switch + jump
     expect(s1.days.list).toEqual([]) // the calendar belonged to 'a' (rule 3)
+    expect(s1.days.cid).toBe('b')
+    expect(s1.search.hits).toBe(convHits) // rule 4: a jump never touches a hit list
+    expect(s1.search.beforeSeq).toBe(9)
     expect(s1.messages).toEqual([]) // no rows from 'a' under 'b'
     const ctx = f.last('context')
     expect(ctx.cid).toBe('b')
@@ -736,5 +805,26 @@ describe('dayKey (§7)', () => {
     const t2 = Date.UTC(2026, 6, 15, 19, 0) / 1000
     expect(dayKey(t2, 'Asia/Tokyo', 4)).toBe('2026-07-16')
     expect(dayKey(t2 - 1, 'Asia/Tokyo', 4)).toBe('2026-07-15')
+  })
+
+  it('converts to the zone FIRST: a DST day (23 h long) does not shift the day key', () => {
+    // America/New_York springs forward 2026-03-08 02:00 EST → 03:00 EDT, so that day is 23 h.
+    // 04:30 EDT on 2026-03-08 = 08:30Z. Wall-clock arithmetic: 04:30 ≥ 04:00 → still 03-08.
+    // Epoch arithmetic (08:30Z − 4 h = 04:30Z, still EST → 2026-03-07 23:30) would say 03-07.
+    const t = Date.UTC(2026, 2, 8, 8, 30) / 1000
+    expect(dayKey(t, 'America/New_York', 4)).toBe('2026-03-08')
+    expect(dayKey(t, 'America/New_York', 0)).toBe('2026-03-08')
+    // 01:30 EST the same morning is still the previous day at day-start 4
+    expect(dayKey(Date.UTC(2026, 2, 8, 6, 30) / 1000, 'America/New_York', 4)).toBe('2026-03-07')
+    // and the fall-back day (25 h) keeps its own boundary too: 03:30 EST on 2026-11-01 = 08:30Z
+    expect(dayKey(Date.UTC(2026, 10, 1, 8, 30) / 1000, 'America/New_York', 4)).toBe('2026-10-31')
+    expect(dayKey(Date.UTC(2026, 10, 1, 9, 30) / 1000, 'America/New_York', 4)).toBe('2026-11-01')
+  })
+
+  it('rolls over month and year boundaries', () => {
+    // 2026-01-01 02:00 JST = 2025-12-31T17:00Z → day-start 4 puts it on 2025-12-31
+    expect(dayKey(Date.UTC(2025, 11, 31, 17, 0) / 1000, 'Asia/Tokyo', 4)).toBe('2025-12-31')
+    // 2026-03-01 01:00 JST → 2026-02-28
+    expect(dayKey(Date.UTC(2026, 1, 28, 16, 0) / 1000, 'Asia/Tokyo', 4)).toBe('2026-02-28')
   })
 })

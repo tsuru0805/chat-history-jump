@@ -35,6 +35,13 @@ export default function App() {
     return new HistoryStore(createApi(), platform)
   }, [])
   useEffect(() => () => store.dispose(), [store])
+  // Dev-only handle: lets the browser console (and the §9 verification run) read the state
+  // machine directly. Stripped from production builds by `import.meta.env.DEV`.
+  useEffect(() => {
+    if (import.meta.env.DEV) {
+      ;(window as unknown as { __historyStore?: HistoryStore }).__historyStore = store
+    }
+  }, [store])
 
   const state = useHistoryStore(store)
   const [calendarOpen, setCalendarOpen] = useState(false)
@@ -138,7 +145,9 @@ export default function App() {
   const setScope = useCallback(
     (s: Scope) => {
       store.setScope(s)
-      if (store.getState().search.query.trim() !== '') setSearchOpen(true)
+      const st = store.getState()
+      const q = s === 'all' ? st.searchAll.query : st.search.query
+      if (q.trim() !== '') setSearchOpen(true)
     },
     [store],
   )
@@ -189,28 +198,27 @@ export default function App() {
             </button>
           )}
         </div>
-        {/* §8: scope of search *and* calendar. Disabled when there is only one conversation. */}
-        <div className="segmented" role="group" aria-label="Search scope">
-          <button
-            type="button"
-            className={scope === 'conversation' ? 'seg on' : 'seg'}
-            aria-pressed={scope === 'conversation'}
-            disabled={!multi}
-            onClick={() => setScope('conversation')}
-          >
-            This chat
-          </button>
-          <button
-            type="button"
-            className={scope === 'all' ? 'seg on' : 'seg'}
-            aria-pressed={scope === 'all'}
-            disabled={!multi}
-            onClick={() => setScope('all')}
-            title={multi ? undefined : 'Only one conversation'}
-          >
-            All chats
-          </button>
-        </div>
+        {/* §8: scope of search *and* calendar. Hidden when the backend has one conversation. */}
+        {multi && (
+          <div className="segmented" role="group" aria-label="Search scope">
+            <button
+              type="button"
+              className={scope === 'conversation' ? 'seg on' : 'seg'}
+              aria-pressed={scope === 'conversation'}
+              onClick={() => setScope('conversation')}
+            >
+              This chat
+            </button>
+            <button
+              type="button"
+              className={scope === 'all' ? 'seg on' : 'seg'}
+              aria-pressed={scope === 'all'}
+              onClick={() => setScope('all')}
+            >
+              All chats
+            </button>
+          </div>
+        )}
         <button
           type="button"
           className={`icon-btn${calendarOpen ? ' active' : ''}`}

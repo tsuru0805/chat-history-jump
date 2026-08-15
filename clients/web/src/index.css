@@ -96,6 +96,9 @@ button {
   background: var(--bg);
   color: var(--fg);
 }
+.search-input::-webkit-search-cancel-button {
+  display: none; /* we render our own clear button */
+}
 .search-input:focus {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
