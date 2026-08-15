@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "chat-history-jump"
 version = "0.1.0"
 description = "Search → jump-to-message, calendar → jump-to-day, and a continuous history stream over a SQLite chat log. Reference server + client algorithm."
-readme = "../README.en.md"
+readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "tsuru0805" }]

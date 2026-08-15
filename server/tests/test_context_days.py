@@ -139,6 +139,38 @@ def test_days_tz_changes_the_date(store: MessageStore):
     assert HistoryService(store, tz="Asia/Tokyo").days("c1")[0].day == "2026-03-02"
 
 
+def test_days_day_start_hour_across_dst(store: MessageStore):
+    # New York springs forward 2026-03-08 02:00 -> 03:00. With a 04:00 day start,
+    # 04:00 local on Mar 8 must be the FIRST minute of Mar 8, and 03:59 the last of Mar 7.
+    svc = HistoryService(store, tz="America/New_York", day_start_hour=4)
+    put(store, 1, "before boundary", created_at=_ts(2026, 3, 8, 3, 59, tz="America/New_York"))
+    put(store, 2, "at boundary", created_at=_ts(2026, 3, 8, 4, 0, tz="America/New_York"))
+    put(store, 3, "fall back night", created_at=_ts(2026, 11, 1, 3, 59, tz="America/New_York"))
+    put(store, 4, "fall back morning", created_at=_ts(2026, 11, 1, 4, 0, tz="America/New_York"))
+    days = {d.day: d.first_seq for d in svc.days("c1")}
+    assert days == {"2026-03-07": 1, "2026-03-08": 2, "2026-10-31": 3, "2026-11-01": 4}
+
+
+def test_days_all_groups_conversations(store: MessageStore, service: HistoryService):
+    put(store, 1, "a1", cid="a", created_at=_ts(2026, 3, 5, 10, 0))
+    put(store, 3, "a3", cid="a", created_at=_ts(2026, 3, 5, 11, 0))
+    put(store, 1, "b1", cid="b", created_at=_ts(2026, 3, 5, 9, 0))
+    put(store, 1, "c1", cid="c", created_at=_ts(2026, 3, 6, 9, 0))
+    out = service.days_all()
+    assert [(d.day, d.count, [(c.conversation_id, c.count, c.first_seq) for c in d.conversations]) for d in out] == [
+        ("2026-03-05", 3, [("a", 2, 1), ("b", 1, 1)]),
+        ("2026-03-06", 1, [("c", 1, 1)]),
+    ]
+
+
+def test_context_anchor_out_of_range_is_validation_error(store: MessageStore, service: HistoryService):
+    from chat_history_jump import ValidationError
+
+    put(store, 1, "a")
+    with pytest.raises(ValidationError):
+        service.context("c1", anchor_seq=10**30)
+
+
 def test_bad_day_start_hour_rejected(store: MessageStore):
     with pytest.raises(ValueError):
         HistoryService(store, day_start_hour=24)

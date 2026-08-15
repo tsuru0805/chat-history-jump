@@ -182,7 +182,8 @@ class MessageStore:
     def list_conversations(self) -> list[dict]:
         rows = self._conn.execute(
             "SELECT conversation_id, COUNT(*) AS n, MIN(created_at) AS first_at, MAX(created_at) AS last_at"
-            " FROM messages WHERE status='completed' GROUP BY conversation_id ORDER BY last_at DESC"
+            " FROM messages WHERE status='completed' GROUP BY conversation_id"
+            " ORDER BY last_at DESC, conversation_id ASC"
         ).fetchall()
         return [
             {"conversation_id": r["conversation_id"], "count": r["n"], "first_at": r["first_at"], "last_at": r["last_at"]}
@@ -205,6 +206,44 @@ class MessageStore:
         sql += " ORDER BY seq DESC LIMIT ?"
         params.append(batch)
         return [self._row(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def scan_desc(self, conversation_id: str, before_seq: Optional[int], batch: int) -> list[Message]:
+        """All completed rows newest first, strictly below `before_seq` — the no-prefilter
+        search path (HistoryService(prefilter="none"))."""
+        sql = "SELECT * FROM messages WHERE conversation_id=? AND status='completed'"
+        params: list = [conversation_id]
+        if before_seq is not None:
+            sql += " AND seq < ?"
+            params.append(before_seq)
+        sql += " ORDER BY seq DESC LIMIT ?"
+        params.append(batch)
+        return [self._row(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def scan_all_desc(
+        self, like_pattern: Optional[str], cursor: Optional[tuple[float, int]], batch: int
+    ) -> list[Message]:
+        """Cross-conversation scan, newest first by (created_at, id), keyset-paged by the
+        same pair. `like_pattern` None = no pre-filter."""
+        sql = "SELECT * FROM messages WHERE status='completed'"
+        params: list = []
+        if like_pattern is not None:
+            sql += " AND content_json LIKE ? ESCAPE '\\'"
+            params.append(like_pattern)
+        if cursor is not None:
+            c, i = cursor
+            sql += " AND (created_at < ? OR (created_at = ? AND id < ?))"
+            params.extend([c, c, i])
+        sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+        params.append(batch)
+        return [self._row(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def all_seq_created(self) -> list[tuple[str, int, float]]:
+        """(conversation_id, seq, created_at) of every completed row — input for global /days."""
+        rows = self._conn.execute(
+            "SELECT conversation_id, seq, created_at FROM messages WHERE status='completed'"
+            " ORDER BY conversation_id, seq"
+        ).fetchall()
+        return [(r["conversation_id"], r["seq"], r["created_at"]) for r in rows]
 
     def seq_created_pairs(self, conversation_id: str) -> list[tuple[int, float]]:
         """(seq, created_at) of every completed row, ordered by seq — input for /days."""

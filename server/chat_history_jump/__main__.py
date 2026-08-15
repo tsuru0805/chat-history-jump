@@ -1,10 +1,11 @@
 """CLI:
 
-    python -m chat_history_jump seed  --db demo.db [--force]
+    python -m chat_history_jump seed  --db demo.db [--force] [--tz Asia/Tokyo]
     python -m chat_history_jump serve --db demo.db [--host 127.0.0.1] [--port 8890]
                                       [--tz Asia/Tokyo] [--day-start-hour 4]
                                       [--visible-text mypkg.mod:func]
-                                      [--cors-origin http://localhost:5173 ...]
+                                      [--prefilter like|none]
+                                      [--cors-origin http://localhost:5173 ...]   (CORS off unless given)
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     p_seed = sub.add_parser("seed", help="write the demo database")
     p_seed.add_argument("--db", required=True)
     p_seed.add_argument("--force", action="store_true")
+    p_seed.add_argument("--tz", default="UTC", help="zone the demo's night-owl 01:30 sessions are written in (serve with the same --tz to see the day_start_hour effect)")
 
     p_serve = sub.add_parser("serve", help="run the read API")
     p_serve.add_argument("--db", required=True)
@@ -43,14 +45,19 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--port", type=int, default=8890)
     p_serve.add_argument("--tz", default="UTC", help="IANA zone for the calendar")
     p_serve.add_argument("--day-start-hour", type=int, default=0, help="hour (0-23) a 'day' starts")
-    p_serve.add_argument("--visible-text", default=None, help="module:function overriding default_visible_text")
-    p_serve.add_argument("--cors-origin", action="append", default=None, help="repeatable; default *")
+    p_serve.add_argument("--visible-text", default=None,
+                         help="module:function overriding default_visible_text (imported and executed as trusted code, "
+                              "resolved on sys.path — run from the directory that contains it, e.g. server/)")
+    p_serve.add_argument("--prefilter", choices=["like", "none"], default="like",
+                         help="'like' = SQL LIKE pre-filter (default); 'none' = full scan, use when your hook rewrites text")
+    p_serve.add_argument("--cors-origin", action="append", default=None,
+                         help="repeatable; CORS is OFF unless given (the web client needs http://localhost:5173)")
 
     args = parser.parse_args(argv)
 
     if args.cmd == "seed":
         try:
-            summary = seed_file(args.db, force=args.force)
+            summary = seed_file(args.db, force=args.force, tz=args.tz)
         except FileExistsError as e:
             print(e, file=sys.stderr)
             return 1
@@ -67,7 +74,8 @@ def main(argv: list[str] | None = None) -> int:
             visible_text=vt,
             tz=args.tz,
             day_start_hour=args.day_start_hour,
-            cors_origins=tuple(args.cors_origin) if args.cors_origin else ("*",),
+            prefilter=args.prefilter,
+            cors_origins=tuple(args.cors_origin) if args.cors_origin else (),
         )
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
         return 0

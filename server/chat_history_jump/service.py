@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -23,7 +23,9 @@ from .store import Message, MessageStore, VisibleTextFn, default_visible_text
 MAX_QUERY_CHARS = 100
 MAX_SEARCH_LIMIT = 100
 MAX_CONTEXT_SIDE = 200
-SNIPPET_CONTEXT_CHARS = 30
+SNIPPET_CONTEXT_CHARS = 30  # unit: Unicode code points (a grapheme cluster may be cut at the edges)
+SQLITE_INT_MIN = -(2**63)
+SQLITE_INT_MAX = 2**63 - 1
 
 
 class ValidationError(ValueError):
@@ -37,6 +39,7 @@ class NotFound(LookupError):
 # --------------------------------------------------------------------------- results
 @dataclass
 class SearchHit:
+    conversation_id: str
     seq: int
     id: int
     role: str
@@ -62,10 +65,45 @@ class SearchResult:
 
 
 @dataclass
+class GlobalSearchResult:
+    hits: list[SearchHit]
+    has_more: bool
+    next_cursor: Optional[str]
+
+    def to_dict(self) -> dict:
+        return {
+            "hits": [asdict(h) for h in self.hits],
+            "has_more": self.has_more,
+            "next_cursor": self.next_cursor,
+        }
+
+
+@dataclass
 class DayInfo:
     day: str  # "YYYY-MM-DD" in the configured local day (see day_start_hour / tz)
     count: int
     first_seq: int
+
+
+@dataclass
+class DayConversation:
+    conversation_id: str
+    count: int
+    first_seq: int
+
+
+@dataclass
+class GlobalDayInfo:
+    day: str
+    count: int
+    conversations: list[DayConversation] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "day": self.day,
+            "count": self.count,
+            "conversations": [asdict(c) for c in self.conversations],
+        }
 
 
 @dataclass
@@ -140,6 +178,40 @@ def clamp(n: Optional[int], lo: int, hi: int, default: int) -> int:
     return max(lo, min(hi, int(n)))
 
 
+def format_global_cursor(created_at: float, row_id: int) -> str:
+    # repr(float) round-trips exactly, so the equality half of the keyset predicate
+    # (created_at = ? AND id < ?) is safe.
+    return f"{float(created_at)!r}:{int(row_id)}"
+
+
+def parse_global_cursor(cursor: Optional[str]) -> Optional[tuple[float, int]]:
+    if cursor is None or cursor == "":
+        return None
+    created, sep, rid = cursor.rpartition(":")
+    if not sep:
+        raise ValidationError("cursor malformed")
+    try:
+        c = float(created)
+        i = int(rid)
+    except ValueError:
+        raise ValidationError("cursor malformed")
+    if c != c or c in (float("inf"), float("-inf")):
+        raise ValidationError("cursor malformed")
+    validate_seq(i, "cursor")
+    return (c, i)
+
+
+def validate_seq(n: Optional[int], name: str) -> Optional[int]:
+    """Cursors/anchors must fit SQLite's signed 64-bit INTEGER, or the driver raises
+    OverflowError deep inside a query (a 500 instead of a 400)."""
+    if n is None:
+        return None
+    n = int(n)
+    if not SQLITE_INT_MIN <= n <= SQLITE_INT_MAX:
+        raise ValidationError(f"{name} out of range")
+    return n
+
+
 # --------------------------------------------------------------------------- service
 class HistoryService:
     def __init__(
@@ -148,12 +220,21 @@ class HistoryService:
         visible_text: Optional[VisibleTextFn] = None,
         tz: str = "UTC",
         day_start_hour: int = 0,
+        prefilter: str = "like",
     ) -> None:
         """
         visible_text  — see store.default_visible_text; the ONLY text path.
         tz            — IANA zone name for the calendar ("Asia/Tokyo", "Europe/Berlin", ...).
         day_start_hour— when a "day" starts, 0-23. Chat at 01:30 with day_start_hour=4 counts
                         as the previous evening (pitfall #5). 0 = plain calendar days.
+        prefilter     — "like" (default): SQL LIKE over the raw JSON narrows candidates before
+                        the precise visible-text match. Complete ONLY when the visible text of
+                        a row is made of contiguous pieces of the stored JSON (true for the
+                        default extractor and for hooks that only *remove* text) AND the query
+                        does not span two content blocks (see docs/api.md "Completeness").
+                        "none": scan every completed row newest-first and match in Python —
+                        always complete, O(rows) per page; use it when your hook rewrites text
+                        (normalises whitespace, decodes markup, joins blocks with spaces...).
         """
         self.store = store
         self.visible_text = visible_text or default_visible_text
@@ -161,6 +242,9 @@ class HistoryService:
         if not 0 <= int(day_start_hour) <= 23:
             raise ValueError("day_start_hour must be 0..23")
         self.day_start_hour = int(day_start_hour)
+        if prefilter not in ("like", "none"):
+            raise ValueError("prefilter must be 'like' or 'none'")
+        self.prefilter = prefilter
 
     # ------------------------------------------------------------------ search
     def search(
@@ -170,19 +254,61 @@ class HistoryService:
         limit: Optional[int] = 20,
         before_seq: Optional[int] = None,
     ) -> SearchResult:
+        """Search ONE conversation. Cursor = seq (newest first)."""
         q = validate_query(q)
         limit = clamp(limit, 1, MAX_SEARCH_LIMIT, 20)
-        pattern = compile_query(q)
-        like = like_pattern_for(q)
-        # Pre-filter batches are bigger than the page: a batch full of false positives
-        # (matches in JSON keys, hidden markers, tool payloads) must not end the page early.
-        batch = max(50, limit * 4)
+        before_seq = validate_seq(before_seq, "before_seq")
+        like = like_pattern_for(q) if self.prefilter == "like" else None
 
+        def fetch(cursor, batch):
+            if like is not None:
+                return self.store.like_prefilter(conversation_id, like, cursor, batch)
+            return self.store.scan_desc(conversation_id, cursor, batch)
+
+        hits, has_more = self._collect_hits(q, limit, before_seq, fetch, lambda row: row.seq)
+        # Cursor = seq of the last TRUE hit; rows we discarded between hits get re-scanned
+        # next page, which is correct (they will be discarded again) and never skips a hit.
+        next_before_seq = hits[-1].seq if (has_more and hits) else None
+        return SearchResult(hits=hits, has_more=has_more, next_before_seq=next_before_seq)
+
+    def search_all(
+        self,
+        q: str,
+        limit: Optional[int] = 20,
+        cursor: Optional[str] = None,
+    ) -> GlobalSearchResult:
+        """Search ACROSS conversations (apps with one thread per topic, ChatGPT-style).
+
+        Ordering is newest first by (created_at, id) — `seq` is per-conversation and cannot
+        order rows from different conversations. The cursor is therefore an opaque string
+        (`"<created_at>:<id>"`); clients pass it back verbatim. Every hit carries its
+        `conversation_id`, so tapping one is `jumpTo(conversation_id, seq)`.
+        """
+        q = validate_query(q)
+        limit = clamp(limit, 1, MAX_SEARCH_LIMIT, 20)
+        cur = parse_global_cursor(cursor)
+        like = like_pattern_for(q) if self.prefilter == "like" else None
+
+        def fetch(c, batch):
+            return self.store.scan_all_desc(like, c, batch)
+
+        hits, has_more = self._collect_hits(q, limit, cur, fetch, lambda row: (row.created_at, row.id))
+        next_cursor = format_global_cursor(hits[-1].created_at, hits[-1].id) if (has_more and hits) else None
+        return GlobalSearchResult(hits=hits, has_more=has_more, next_cursor=next_cursor)
+
+    def _collect_hits(self, q, limit, cursor, fetch, cursor_of):
+        """Shared loop: fetch batches newest-first from `cursor`, keep rows whose VISIBLE
+        text matches, stop at limit+1 true hits or when the source is exhausted.
+
+        Batches are bigger than the page on purpose: a batch full of false positives
+        (matches in JSON keys, hidden markers, tool payloads) must not end the page early
+        (pitfall #4)."""
+        pattern = compile_query(q)
+        batch = max(50, limit * 4)
         hits: list[SearchHit] = []
-        cursor = before_seq
         exhausted = False
         while len(hits) < limit + 1 and not exhausted:
-            rows = self.store.like_prefilter(conversation_id, like, cursor, batch)
+            rows = fetch(cursor, batch)
             if len(rows) < batch:
                 exhausted = True
             for row in rows:
@@ -194,13 +320,9 @@ class HistoryService:
                 if len(hits) == limit + 1:
                     break
             if rows:
-                cursor = rows[-1].seq
+                cursor = cursor_of(rows[-1])
         has_more = len(hits) > limit
-        hits = hits[:limit]
-        # Cursor = seq of the last TRUE hit; rows we discarded between hits get re-scanned
-        # next page, which is correct (they will be discarded again) and never skips a hit.
-        next_before_seq = hits[-1].seq if (has_more and hits) else None
-        return SearchResult(hits=hits, has_more=has_more, next_before_seq=next_before_seq)
+        return hits[:limit], has_more
 
     @staticmethod
     def _hit(row: Message, text: str, start: int, end: int) -> SearchHit:
@@ -208,6 +330,7 @@ class HistoryService:
         # units, Swift counts grapheme clusters — one emoji before the match and every
         # client highlights the wrong slice. Ship the three pieces of the string instead.
         return SearchHit(
+            conversation_id=row.conversation_id,
             seq=row.seq,
             id=row.id,
             role=row.role,
@@ -219,6 +342,16 @@ class HistoryService:
         )
 
     # -------------------------------------------------------------------- days
+    def day_key(self, created_at: float) -> str:
+        """Local day of a timestamp, honouring day_start_hour.
+
+        Convert to the zone FIRST, then move the wall clock back by day_start_hour.
+        Doing it the other way round (shift the epoch, then convert) is wrong across DST:
+        New York 2026-03-08 04:00 with a 04:00 boundary would land on March 7.
+        """
+        local = datetime.fromtimestamp(created_at, tz=self.tz)
+        return (local - timedelta(hours=self.day_start_hour)).date().isoformat()
+
     def days(self, conversation_id: str) -> list[DayInfo]:
         """One entry per local day that has at least one message.
 
@@ -228,10 +361,8 @@ class HistoryService:
         reader expects (pitfall #6).
         """
         out: dict[str, DayInfo] = {}
-        shift = self.day_start_hour * 3600
         for seq, created_at in self.store.seq_created_pairs(conversation_id):
-            local = datetime.fromtimestamp(created_at - shift, tz=timezone.utc).astimezone(self.tz)
-            key = local.date().isoformat()
+            key = self.day_key(created_at)
             info = out.get(key)
             if info is None:
                 out[key] = DayInfo(day=key, count=1, first_seq=seq)
@@ -240,6 +371,29 @@ class HistoryService:
                 if seq < info.first_seq:
                     info.first_seq = seq
         return [out[k] for k in sorted(out)]
+
+    def days_all(self) -> list[GlobalDayInfo]:
+        """Calendar ACROSS conversations: per local day, the total count and the list of
+        conversations touched that day (each with its own first_seq, so tapping one is
+        `jumpTo(conversation_id, first_seq, 'top')`). Conversations within a day are
+        sorted by conversation_id (deterministic; clients may re-sort by whatever they
+        show, e.g. a title)."""
+        out: dict[str, dict[str, DayConversation]] = {}
+        for cid, seq, created_at in self.store.all_seq_created():
+            key = self.day_key(created_at)
+            per_day = out.setdefault(key, {})
+            info = per_day.get(cid)
+            if info is None:
+                per_day[cid] = DayConversation(conversation_id=cid, count=1, first_seq=seq)
+            else:
+                info.count += 1
+                if seq < info.first_seq:
+                    info.first_seq = seq
+        result = []
+        for day in sorted(out):
+            convs = [out[day][c] for c in sorted(out[day])]
+            result.append(GlobalDayInfo(day=day, count=sum(c.count for c in convs), conversations=convs))
+        return result
 
     # ----------------------------------------------------------------- context
     def context(
@@ -259,6 +413,7 @@ class HistoryService:
         """
         before_n = clamp(before, 0, MAX_CONTEXT_SIDE, 30)
         after_n = clamp(after, 0, MAX_CONTEXT_SIDE, 30)
+        anchor_seq = validate_seq(anchor_seq, "anchor_seq")
         requested = anchor_seq
         if anchor_seq is None:
             resolved = self.store.latest_seq(conversation_id)

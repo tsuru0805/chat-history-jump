@@ -187,6 +187,52 @@ def test_search_scoped_to_conversation(store: MessageStore, service: HistoryServ
     assert service.search("nope", "lighthouse").hits == []
 
 
+def test_query_spanning_two_blocks_documented_limit_and_full_scan_mode(store: MessageStore):
+    # visible text joins blocks with "\n"; the LIKE pre-filter cannot see across the block
+    # boundary. Default mode: documented miss. prefilter="none": complete.
+    store.insert("c1", 1, "assistant", [{"type": "text", "text": "foo"}, {"type": "text", "text": "bar"}], 1.0)
+    assert HistoryService(store).search("c1", "foo\nbar").hits == []
+    assert [h.seq for h in HistoryService(store, prefilter="none").search("c1", "foo\nbar").hits] == [1]
+
+
+def test_prefilter_none_pages_identically(store: MessageStore):
+    for seq in range(1, 61):
+        put(store, seq, "lighthouse" if seq % 2 else "filler")
+    a = HistoryService(store); b = HistoryService(store, prefilter="none")
+    def all_hits(svc):
+        out, cur = [], None
+        while True:
+            r = svc.search("c1", "lighthouse", limit=7, before_seq=cur)
+            out += [h.seq for h in r.hits]
+            if not r.has_more:
+                return out
+            cur = r.next_before_seq
+    assert all_hits(a) == all_hits(b) == list(range(59, 0, -2))
+
+
+def test_search_all_orders_by_time_then_id_and_pages(store: MessageStore, service: HistoryService):
+    put(store, 1, "lighthouse a1", cid="a", created_at=100.0)
+    put(store, 2, "lighthouse a2", cid="a", created_at=300.0)
+    put(store, 1, "lighthouse b1", cid="b", created_at=200.0)
+    put(store, 2, "lighthouse b2", cid="b", created_at=300.0)  # same time as a2 -> id decides
+    seen, cur = [], None
+    while True:
+        r = service.search_all("lighthouse", limit=1, cursor=cur)
+        seen += [(h.conversation_id, h.seq) for h in r.hits]
+        if not r.has_more:
+            break
+        cur = r.next_cursor
+    assert seen == [("b", 2), ("a", 2), ("b", 1), ("a", 1)]
+
+
+def test_search_all_false_positive_batches_and_hidden_content(store: MessageStore, service: HistoryService):
+    put(store, 1, "true lighthouse", cid="a", created_at=1.0)
+    for i in range(2, 200):
+        store.insert("b", i, "assistant", [{"type": "tool_use", "input": {"q": "lighthouse"}}], float(i))
+    r = service.search_all("lighthouse", limit=5)
+    assert [(h.conversation_id, h.seq) for h in r.hits] == [("a", 1)] and r.has_more is False
+
+
 def test_hit_carries_archived_flag_and_role(store: MessageStore, service: HistoryService):
     put(store, 1, "old lighthouse", archived=True, role="assistant")
     put(store, 2, "new lighthouse")

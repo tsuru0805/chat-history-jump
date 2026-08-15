@@ -1,0 +1,244 @@
+import SwiftUI
+import HistoryCore
+
+/// The history stream: `ScrollViewReader` + `LazyVStack` with stable ids (docs §6, SwiftUI
+/// bullet). Newest at the bottom on open, day dividers as their own rows (docs §7), page
+/// older when the first rows come into view, page newer at the bottom when `hasMoreAfter`.
+///
+/// Anchor landing (docs §4): every layout signal we can get — the content size of the lazy
+/// stack (`onGeometryChange`), a change of the row array (`onChange(of: rows)`), and every
+/// row `onAppear` — calls `store.layoutChanged()`, which re-issues `scrollTo` while an anchor
+/// is pending and restarts the 160 ms settle timer. The store owns the timer and the
+/// generation; this view only forwards signals and performs the actual `proxy.scrollTo`.
+///
+/// Viewport keeping on prepend (docs §6): `.scrollPosition(id:anchor:)` (iOS 17) bound to
+/// `positionID` — SwiftUI keeps the row identified by the binding at the same place when
+/// rows are inserted before it, so `loadOlder` needs no manual re-anchoring. See README.
+struct HistoryStreamView: View {
+    let store: HistoryStore
+
+    /// Row currently at the top of the viewport (kept there across prepends by SwiftUI).
+    @State private var positionID: StreamRowID?
+    /// Seqs of message rows currently instantiated by the lazy stack (≈ visible + a small margin).
+    @State private var visibleSeqs = Set<Int>()
+
+    /// How many rows from either end count as "near the edge" for paging.
+    private let pageTriggerRows = 3
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                LazyVStack(spacing: 0) {
+                    if store.loadingOlder {
+                        ProgressView().padding(.vertical, 10)
+                    } else if !store.hasMoreBefore && !store.messages.isEmpty {
+                        Text("Beginning of conversation")
+                            .font(.caption2).foregroundStyle(.tertiary)
+                            .padding(.vertical, 12)
+                    }
+                    ForEach(store.rows) { row in
+                        rowView(row)
+                            .id(row.id)
+                    }
+                    if store.loadingNewer {
+                        ProgressView().padding(.vertical, 10)
+                    }
+                }
+                .scrollTargetLayout()
+                .onGeometryChange(for: CGSize.self) { proxy in
+                    proxy.size
+                } action: { _ in
+                    // Content size changed: rows got measured, page merged, fonts settled…
+                    store.layoutChanged()
+                }
+            }
+            .scrollPosition(id: $positionID, anchor: .top)
+            .overlay { emptyState }
+            .onAppear {
+                // §4: the only platform-specific call.
+                store.scrollTo = { seq, mode in
+                    let target = targetRowID(for: seq, mode: mode)
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) {
+                        proxy.scrollTo(target, anchor: unitPoint(for: mode))
+                    }
+                }
+            }
+            .onChange(of: store.rows) { _, _ in
+                store.layoutChanged()
+            }
+            .onChange(of: store.pendingAnchor == nil) { _, settled in
+                // Once landed, the first rows may already be on screen (a day jump puts the
+                // anchor at the very top): (re)check paging now, since their onAppear is past.
+                if settled { maybePage() }
+            }
+        }
+    }
+
+    // MARK: rows
+
+    @ViewBuilder
+    private func rowView(_ row: StreamRow) -> some View {
+        switch row {
+        case let .day(_, label):
+            DayDividerView(label: label)
+        case let .message(m):
+            MessageRowView(message: m,
+                           timeLabel: store.keyer.timeLabel(createdAt: m.createdAt),
+                           flashed: store.flashSeq == m.seq)
+                .onAppear { rowAppeared(m.seq) }
+                .onDisappear { rowDisappeared(m.seq) }
+        }
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        if store.messages.isEmpty {
+            if store.loadingStream {
+                ProgressView("Loading…")
+            } else {
+                Text(store.cid.isEmpty ? "No conversation" : "No messages")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: layout signals & paging
+
+    private func rowAppeared(_ seq: Int) {
+        visibleSeqs.insert(seq)
+        store.layoutChanged()   // a row materialising is a layout change (§4)
+        maybePage()
+    }
+
+    private func rowDisappeared(_ seq: Int) {
+        visibleSeqs.remove(seq)
+    }
+
+    /// Page when one of the first/last few loaded rows is on screen. Suppressed while an
+    /// anchor is pending: right after `open`/`jumpTo` the lazy stack briefly materialises rows
+    /// from the top of the new content, and paging would release the anchor before we ever
+    /// landed on it (§4 rule 3 wants paging to release the anchor — on *user* paging).
+    private func maybePage() {
+        guard store.pendingAnchor == nil, !store.messages.isEmpty else { return }
+        let head = store.messages.prefix(pageTriggerRows).map(\.seq)
+        if store.hasMoreBefore, !store.loadingOlder, head.contains(where: visibleSeqs.contains) {
+            Task { await store.loadOlder() }
+        }
+        let tail = store.messages.suffix(pageTriggerRows).map(\.seq)
+        if store.hasMoreAfter, !store.loadingNewer, tail.contains(where: visibleSeqs.contains) {
+            Task { await store.loadNewer() }
+        }
+    }
+
+    // MARK: scrollTo mapping
+
+    /// For a `top` landing on a day's first message, target the day divider directly above it
+    /// (if any) so the divider is visible too; the message is still the first bubble at the top.
+    private func targetRowID(for seq: Int, mode: AnchorMode) -> StreamRowID {
+        let id = StreamRowID.message(seq)
+        guard mode == .top, let i = store.rows.firstIndex(where: { $0.id == id }), i > 0,
+              case .day = store.rows[i - 1] else { return id }
+        return store.rows[i - 1].id
+    }
+
+    private func unitPoint(for mode: AnchorMode) -> UnitPoint {
+        switch mode {
+        case .center: return .center
+        case .top: return .top
+        case .bottom: return .bottom
+        }
+    }
+}
+
+struct DayDividerView: View {
+    let label: String
+    var body: some View {
+        HStack(spacing: 10) {
+            Rectangle().fill(.quaternary).frame(height: 1)
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            Rectangle().fill(.quaternary).frame(height: 1)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+}
+
+struct MessageRowView: View {
+    let message: Message
+    let timeLabel: String
+    let flashed: Bool
+
+    private var isUser: Bool { message.role == "user" }
+    private var isAssistant: Bool { message.role == "assistant" }
+
+    var body: some View {
+        Group {
+            if isUser || isAssistant {
+                bubble
+            } else {
+                systemRow
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 3)
+        .background(flashed ? Color.yellow.opacity(0.35) : Color.clear)
+        .animation(.easeOut(duration: 0.5), value: flashed)
+    }
+
+    private var bubble: some View {
+        HStack(alignment: .bottom, spacing: 0) {
+            if isUser { Spacer(minLength: 56) }
+            VStack(alignment: isUser ? .trailing : .leading, spacing: 3) {
+                textView
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(isUser ? Color.accentColor.opacity(0.18) : Color(.secondarySystemBackground),
+                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                footer
+            }
+            if !isUser { Spacer(minLength: 56) }
+        }
+    }
+
+    private var systemRow: some View {
+        VStack(spacing: 2) {
+            textView
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            footer
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private var textView: some View {
+        if message.text.isEmpty {
+            Text("(no visible text)").italic().foregroundStyle(.tertiary)
+        } else {
+            Text(message.text).textSelection(.enabled)
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 4) {
+            if !isUser && !isAssistant {
+                Text(message.role)
+                Text("·")
+            }
+            Text(timeLabel)
+            if message.archived {
+                Text("·")
+                Text("archived")
+            }
+        }
+        .font(.caption2)
+        .foregroundStyle(.tertiary)
+    }
+}
