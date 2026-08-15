@@ -38,6 +38,10 @@ public enum SearchScope: String, Equatable, CaseIterable, Sendable {
 /// §8 `search.conv` — cursor is an **int** (`before_seq`).
 public struct ConversationSearchState: Equatable, Sendable {
     public var gen = 0
+    /// Which conversation these hits were fetched for (§8 rule 4 / pitfall #23). The list
+    /// survives a cross-conversation jump, but its `beforeSeq` belongs to *this* cid, so
+    /// `loadMore` is refused while it differs from `stream.cid`. Empty until a search succeeds.
+    public var cid = ""
     public var query = ""
     public var hits: [SearchHit] = []
     public var hasMore = false
@@ -140,10 +144,17 @@ public final class HistoryStore {
     /// every layout change while an anchor is pending and once more when the settle timer fires.
     @ObservationIgnored public var scrollTo: ((Int, AnchorMode) -> Void)?
 
+    /// §4 "the scroll-provenance gate". Not observed: it changes many times per gesture and
+    /// nothing renders from it — the view asks `pagingDecision(...)` at the moment it matters.
+    @ObservationIgnored private var provenance = ScrollProvenance()
+
     @ObservationIgnored private let api: HistoryAPI
     @ObservationIgnored private let scheduler: WorkScheduler
     @ObservationIgnored private var settleWork: ScheduledWork?
-    @ObservationIgnored private var debounceWork: ScheduledWork?
+    /// One debounce per box (§8: four independent boxes). A shared timer would let a keystroke
+    /// in one scope cancel the other box's pending request.
+    @ObservationIgnored private var debounceConvWork: ScheduledWork?
+    @ObservationIgnored private var debounceAllWork: ScheduledWork?
     @ObservationIgnored private var flashWork: ScheduledWork?
     @ObservationIgnored private let locale: Locale
     /// The debounced search request the last keystroke / scope switch started, if any. The UI
@@ -168,6 +179,33 @@ public final class HistoryStore {
 
     /// The scope control is hidden when the backend has a single conversation (§8, last line).
     public var supportsGlobalScope: Bool { conversations.count > 1 }
+
+    // MARK: - §4 the scroll-provenance gate
+
+    /// True while a real gesture (or the momentum it caused) is driving the list. Exposed for
+    /// tests and diagnostics; the view never branches on it directly.
+    public var userDriving: Bool { provenance.userDriving }
+
+    /// The view feeds gesture / scroll-phase events in here. Programmatic scrolls the store
+    /// performs itself (`open`, `jumpTo`, the settle correction) clear the flag on their own;
+    /// a programmatic scroll the *view* performs (the re-anchor after a prepend) reports
+    /// `.programmaticScroll` through this method.
+    public func noteScroll(_ event: ScrollProvenance.Event) {
+        provenance.handle(event)
+    }
+
+    /// §4 `maybePage()`: the decision, so the view contains no part of the rule. Everything it
+    /// reads — the gate, the pending anchor, `hasMore*`, the re-entrancy flags — lives here.
+    public func pagingDecision(topEdgeVisible: Bool, bottomEdgeVisible: Bool) -> PagingDecision {
+        provenance.decide(StreamEdges(topVisible: topEdgeVisible,
+                                      bottomVisible: bottomEdgeVisible,
+                                      hasMessages: !messages.isEmpty,
+                                      anchorPending: pendingAnchor != nil,
+                                      hasMoreBefore: hasMoreBefore,
+                                      hasMoreAfter: hasMoreAfter,
+                                      loadingOlder: loadingOlder,
+                                      loadingNewer: loadingNewer))
+    }
 
     /// What the search UI renders — the box `scope` selects, nothing else.
     public var displayedSearch: DisplayedSearch {
@@ -218,6 +256,7 @@ public final class HistoryStore {
         gen += 1
         let g = gen
         cid = newCid
+        provenance.handle(.programmaticScroll)         // §4: a landing is ours, not the user's
         cancelSettle()
         setMessages([])
         hasMoreBefore = false
@@ -225,7 +264,7 @@ public final class HistoryStore {
         loadingOlder = false
         loadingNewer = false
         pendingAnchor = nil
-        flashSeq = nil
+        clearFlash()
         lastError = nil
         resetConversationSearch(rerun: true)
         resetConversationDays(for: newCid)
@@ -259,15 +298,26 @@ public final class HistoryStore {
     /// a jump does — one bump covers switch + jump — and drops **only** `days.conv`. Both hit
     /// lists and `days.all` are left alone: the user usually wants the next hit, which may live
     /// in yet another conversation (§8 rules 3 and 4).
+    ///
+    /// A switch also empties the stream window *before* the request goes out: those rows were
+    /// conversation A's, and if B's `context` fails they would otherwise stay on screen forever
+    /// under B's name — a conversation permanently displaying another one's messages.
     public func jumpTo(conversationId: String?, seq: Int, mode: AnchorMode) async {
         let target = (conversationId?.isEmpty == false) ? conversationId! : cid
         if target != cid {
             cid = target                               // switch first
             resetConversationDays(for: target)         // §8 rule 3
+            setMessages([])                            // A's rows are not B's
+            hasMoreBefore = false
+            hasMoreAfter = false
+            prependAnchorSeq = nil
+            clearFlash()                               // A's highlighted row is gone with it
         }
         gen += 1                                       // one bump covers switch + jump
         let g = gen
+        provenance.handle(.programmaticScroll)         // §4: the landing is ours
         cancelSettle()                                 // §4 rule 4
+        pendingAnchor = nil                            // A's anchor cannot land in B
         loadingOlder = false                           // §8 rule 5: the new generation owns them
         loadingNewer = false
         lastError = nil
@@ -353,25 +403,17 @@ public final class HistoryStore {
 
     // MARK: - §8 scope
 
-    /// Switching scope displays the other box. Nothing is copied across — least of all a
-    /// cursor (§8 rule 2). The *typed query* follows the user (they are looking for the same
-    /// thing, elsewhere), which is done by running the destination box's own `setQuery`: that
-    /// bumps its generation and clears its hits + cursor, exactly like any query change.
-    /// If the destination box already holds that query, its results are still valid — shown
-    /// as they are, no refetch.
+    /// §8 rule 2, literally: switching scope assigns `scope` and **nothing else**.
+    ///
+    /// It does not copy the query into the other box, does not clear the box being left, does
+    /// not refetch the box being entered, and does not bump any generation. Two of those are
+    /// not merely untidy but wrong: bumping the leaving box's generation would leave its
+    /// in-flight request unable to clear its own `loading` (rule 5) — stuck spinner forever —
+    /// and a response for the box the user is not looking at is not "stale", it lands in its
+    /// own box and is there when they switch back. Even the pending debounce of the box being
+    /// left stays armed: it belongs to that box (each has its own timer).
     public func setScope(_ newScope: SearchScope) {
-        guard newScope != scope else { return }
-        let carried = displayedSearch.query
         scope = newScope
-        switch newScope {
-        case .conversation where searchConv.query != carried:
-            setQuery(carried)
-        case .all where searchAll.query != carried:
-            setQuery(carried)
-        default:
-            debounceWork?.cancel()                     // a debounce for the box we just left
-            debounceWork = nil
-        }
     }
 
     // MARK: - §2 / §8 search
@@ -381,11 +423,11 @@ public final class HistoryStore {
     /// hits/cursor are reset immediately (§2: "reset on EVERY query change, or loadMore()
     /// pages the new query with the old query's cursor"); only the *request* is debounced.
     public func setQuery(_ q: String) {
-        debounceWork?.cancel()
-        debounceWork = nil
         let sg: Int
         switch scope {
         case .conversation:
+            debounceConvWork?.cancel()
+            debounceConvWork = nil
             searchConv.gen += 1
             sg = searchConv.gen
             searchConv.query = q
@@ -398,6 +440,8 @@ public final class HistoryStore {
                 return
             }
         case .all:
+            debounceAllWork?.cancel()
+            debounceAllWork = nil
             searchAll.gen += 1
             sg = searchAll.gen
             searchAll.query = q
@@ -411,9 +455,13 @@ public final class HistoryStore {
             }
         }
         let issuedScope = scope
-        debounceWork = scheduler.schedule(after: debounce) { [weak self] in
+        let work = scheduler.schedule(after: debounce) { [weak self] in
             guard let self else { return }
             self.searchTask = Task { await self.runSearch(scope: issuedScope, query: q, gen: sg) }
+        }
+        switch issuedScope {
+        case .conversation: debounceConvWork = work
+        case .all: debounceAllWork = work
         }
     }
 
@@ -426,9 +474,12 @@ public final class HistoryStore {
             do {
                 let resp = try await api.search(cid: issuedCid, query: query, limit: searchLimit, beforeSeq: nil)
                 guard sg == searchConv.gen else { return }   // stale: do NOT touch loading (§8 rule 5)
+                searchConv.cid = issuedCid                   // the cid these hits (and this
+                                                             // `beforeSeq`) belong to — rule 4
                 searchConv.hits = resp.hits
                 searchConv.hasMore = resp.hasMore
                 searchConv.beforeSeq = resp.nextBeforeSeq
+                searchConv.error = nil
                 searchConv.loading = false
             } catch {
                 guard sg == searchConv.gen else { return }
@@ -444,6 +495,7 @@ public final class HistoryStore {
                 searchAll.hits = resp.hits                   // server order, never re-sorted (§8 rule 1)
                 searchAll.hasMore = resp.hasMore
                 searchAll.cursor = resp.nextCursor           // opaque
+                searchAll.error = nil
                 searchAll.loading = false
             } catch {
                 guard sg == searchAll.gen else { return }
@@ -460,11 +512,18 @@ public final class HistoryStore {
         }
     }
 
+    /// Blocked while the hit list belongs to another conversation (§8 rule 4 / pitfall #23):
+    /// after a cross-conversation jump the list is still on screen, but `beforeSeq` is
+    /// conversation A's seq and paging it against B would silently return the wrong messages.
+    /// The way out is re-running the query, which re-tags the box — not paging it.
+    public var canLoadMoreConversationHits: Bool { searchConv.cid == cid }
+
     private func searchConvLoadMore() async {
+        guard searchConv.cid == cid else { return }          // pitfall #23
         guard !searchConv.loading, searchConv.hasMore, let beforeSeq = searchConv.beforeSeq else { return }
         let sg = searchConv.gen
         let query = searchConv.query
-        let issuedCid = cid
+        let issuedCid = searchConv.cid                       // the hits' own cid, == `cid` here
         searchConv.loading = true
         do {
             let resp = try await api.search(cid: issuedCid, query: query, limit: searchLimit, beforeSeq: beforeSeq)
@@ -472,6 +531,7 @@ public final class HistoryStore {
             searchConv.hits += resp.hits                     // server order
             searchConv.hasMore = resp.hasMore
             searchConv.beforeSeq = resp.nextBeforeSeq
+            searchConv.error = nil
             searchConv.loading = false
         } catch {
             guard sg == searchConv.gen else { return }
@@ -491,6 +551,7 @@ public final class HistoryStore {
             searchAll.hits += resp.hits                      // append in arrival order (§8 rule 1)
             searchAll.hasMore = resp.hasMore
             searchAll.cursor = resp.nextCursor
+            searchAll.error = nil
             searchAll.loading = false
         } catch {
             guard sg == searchAll.gen else { return }
@@ -551,18 +612,28 @@ public final class HistoryStore {
     /// once right after `open`/`jumpTo` set the anchor).
     public func layoutChanged() {
         guard let p = pendingAnchor, p.gen == gen else { return }
-        scrollTo?(p.seq, p.mode)                       // idempotent; do it every time
+        performScroll(p)                               // idempotent; do it every time
         settleWork?.cancel()
         settleWork = scheduler.schedule(after: quiet) { [weak self] in
             self?.settleFired()
         }
     }
 
+    /// The settle step **positions the list and nothing else** (§4, failure mode 1). It does
+    /// not check the edges, does not page, and does not ask the view to: a landing at the top
+    /// *is* near the top, so "the landing finished, are we near an edge?" opens the app in the
+    /// middle of the history (pitfall #21).
     private func settleFired() {
         settleWork = nil
         guard let p = pendingAnchor, p.gen == gen else { return }
-        scrollTo?(p.seq, p.mode)                       // final correction
+        performScroll(p)                               // final correction
         pendingAnchor = nil
+    }
+
+    /// Every scroll the store performs is ours, so the gate closes first (§4).
+    private func performScroll(_ p: PendingAnchor) {
+        provenance.handle(.programmaticScroll)
+        scrollTo?(p.seq, p.mode)
     }
 
     private func cancelSettle() {
@@ -588,21 +659,27 @@ public final class HistoryStore {
         }
     }
 
+    private func clearFlash() {
+        flashWork?.cancel()
+        flashWork = nil
+        flashSeq = nil
+    }
+
     /// §3: those hits were the old conversation's. Bumps the box's generation (so an in-flight
     /// response is dropped) and clears hits + cursor; the typed query stays and is re-run if
     /// the user had one.
     private func resetConversationSearch(rerun: Bool) {
-        debounceWork?.cancel()
-        debounceWork = nil
+        debounceConvWork?.cancel()
+        debounceConvWork = nil
         let query = searchConv.query
-        var s = ConversationSearchState()
+        var s = ConversationSearchState()               // including `cid`: nothing is tagged yet
         s.gen = searchConv.gen + 1
         s.query = query
         searchConv = s
         guard rerun, scope == .conversation,
               !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let sg = searchConv.gen
-        debounceWork = scheduler.schedule(after: debounce) { [weak self] in
+        debounceConvWork = scheduler.schedule(after: debounce) { [weak self] in
             guard let self else { return }
             self.searchTask = Task { await self.runSearch(scope: .conversation, query: query, gen: sg) }
         }

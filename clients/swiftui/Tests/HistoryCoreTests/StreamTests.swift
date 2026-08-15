@@ -95,6 +95,63 @@ final class StreamTests: XCTestCase {
         XCTAssertEqual(store.flashSeq, 4)
     }
 
+    /// §8: a jump into another conversation empties the stream window *before* the request
+    /// goes out. Leaving A's rows up while B loads means B shows A's history — and if B's
+    /// request fails, it shows it permanently (see FailureTests).
+    func testCrossConversationJumpClearsTheOldRowsBeforeTheResponseArrives() async {
+        let entered = Gate(), release = Gate()
+        api.contextHandler = { call in
+            if call.cid == "trip-planning" {
+                entered.open()
+                await release.wait()
+                return Fixture.context(anchor: 3, [2, 3, 4], before: true, after: true)
+            }
+            return Fixture.context(anchor: 10, [7, 8, 9, 10], before: true)
+        }
+        await store.open("demo")
+        XCTAssertEqual(store.messages.map(\.seq), [7, 8, 9, 10])
+        XCTAssertTrue(store.hasMoreBefore)
+
+        let jump = Task { await self.store.jumpToHit(Fixture.hit("trip-planning", 3)) }
+        await entered.wait()
+
+        XCTAssertEqual(store.cid, "trip-planning")
+        XCTAssertTrue(store.messages.isEmpty, "conversation A's rows were left on B's screen")
+        XCTAssertTrue(store.rows.isEmpty)
+        XCTAssertFalse(store.hasMoreBefore, "A's paging flags would page A's seqs into B")
+        XCTAssertFalse(store.hasMoreAfter)
+        XCTAssertNil(store.pendingAnchor)
+        XCTAssertNil(store.flashSeq)
+
+        release.open()
+        await jump.value
+        XCTAssertEqual(store.messages.map(\.seq), [2, 3, 4])
+        XCTAssertEqual(store.flashSeq, 3)
+    }
+
+    /// A jump inside the open conversation keeps what is on screen while it loads — there is
+    /// no risk of showing another conversation's rows, and blanking would flash the list.
+    func testSameConversationJumpKeepsTheRowsUntilTheResponseArrives() async {
+        let entered = Gate(), release = Gate()
+        api.contextHandler = { call in
+            guard let anchor = call.anchorSeq else {
+                return Fixture.context(anchor: 10, [7, 8, 9, 10], before: true)
+            }
+            entered.open()
+            await release.wait()
+            return Fixture.context(anchor: anchor, [2, 3, 4], before: true, after: true)
+        }
+        await store.open("demo")
+
+        let jump = Task { await self.store.jumpTo(seq: 3, mode: .center) }
+        await entered.wait()
+        XCTAssertEqual(store.messages.map(\.seq), [7, 8, 9, 10])
+
+        release.open()
+        await jump.value
+        XCTAssertEqual(store.messages.map(\.seq), [2, 3, 4])
+    }
+
     /// A calendar day is `before=0, after=PAGE` (§2).
     func testDayJumpAsksForNothingBeforeTheAnchor() async {
         await store.open("demo")

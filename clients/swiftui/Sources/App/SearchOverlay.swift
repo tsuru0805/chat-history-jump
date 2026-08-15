@@ -123,6 +123,15 @@ struct SearchOverlay: View {
                         .font(.caption).foregroundStyle(.tertiary)
                         .frame(maxWidth: .infinity)
                         .listRowSeparator(.hidden)
+                } else if store.scope == .conversation, !store.canLoadMoreConversationHits {
+                    // The list outlived the conversation it was found in, so its `before_seq`
+                    // points into that one and paging is refused (docs §8 rule 4 / pitfall #23).
+                    // Say so, since the way out is re-running the query, not scrolling harder.
+                    Text("More results exist in \(store.searchConv.cid). Search again to page them in \(store.cid).")
+                        .font(.caption).foregroundStyle(.tertiary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                        .listRowSeparator(.hidden)
                 }
             }
             .listStyle(.plain)

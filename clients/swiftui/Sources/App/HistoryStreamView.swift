@@ -17,6 +17,12 @@ import HistoryCore
 /// `.defaultScrollAnchor(.bottom)` and neither all behave identically here — the rows stay put,
 /// but the new batch above is unreachable until something lays it out. See `keepViewport(_:)`
 /// and the README ("Keeping the viewport when prepending").
+///
+/// Scroll provenance (docs §4 "The scroll-provenance gate", pitfall #21): this view decides
+/// *nothing* about paging. It reports gesture events to the store (`noteScroll`) and asks
+/// `store.pagingDecision(topEdgeVisible:bottomEdgeVisible:)`; the rule itself is
+/// `HistoryCore.ScrollProvenance`, which is unit-tested. Paging is never triggered by a
+/// landing: neither `open`/`jumpTo` nor the settle correction call `maybePage()`.
 struct HistoryStreamView: View {
     let store: HistoryStore
 
@@ -68,12 +74,7 @@ struct HistoryStreamView: View {
             .onChange(of: store.prependTick) { _, _ in
                 keepViewport(proxy)
             }
-            .onChange(of: store.pendingAnchor == nil) { _, settled in
-                // A day jump lands with the anchor at the very top, so the top sentinel is
-                // already on screen and its onAppear is past: re-check now that paging is
-                // allowed again.
-                if settled { maybePage() }
-            }
+            .modifier(ScrollProvenanceGate(store: store, recheck: maybePage))
         }
     }
 
@@ -157,28 +158,30 @@ struct HistoryStreamView: View {
               newFirst != keep else { return }
         var t = Transaction()
         t.disablesAnimations = true
+        // Both hops are *our* scrolling: the second one puts the top sentinel back on screen,
+        // and without closing the gate first that would page again immediately — the runaway
+        // this file's header warns about (§4 / pitfall #21).
+        store.noteScroll(.programmaticScroll)
         withTransaction(t) { proxy.scrollTo(StreamRowID.message(newFirst), anchor: .top) }
         Task { @MainActor in
             var t2 = Transaction()
             t2.disablesAnimations = true
+            store.noteScroll(.programmaticScroll)
             withTransaction(t2) { proxy.scrollTo(StreamRowID.message(keep), anchor: .top) }
         }
     }
 
     // MARK: paging
 
-    /// Page when an edge sentinel is on screen. Suppressed while an anchor is pending: right
-    /// after `open`/`jumpTo` the lazy stack materialises the edges before the scroll lands, and
-    /// paging would release the anchor before we ever got to it (§4 rule 3 wants paging to
-    /// release the anchor on *user* paging).
+    /// Ask the store; do what it says. The gate (is the *user* scrolling?), the pending-anchor
+    /// suppression and the re-entrancy flags are all in `HistoryCore` — see
+    /// `ScrollProvenance.decide`. Called from the sentinels' `onAppear` and from the gesture
+    /// events, never from a landing.
     private func maybePage() {
-        guard store.pendingAnchor == nil, !store.messages.isEmpty else { return }
-        if topEdgeVisible, store.hasMoreBefore, !store.loadingOlder {
-            Task { await store.loadOlder() }
-        }
-        if bottomEdgeVisible, store.hasMoreAfter, !store.loadingNewer {
-            Task { await store.loadNewer() }
-        }
+        let decision = store.pagingDecision(topEdgeVisible: topEdgeVisible,
+                                            bottomEdgeVisible: bottomEdgeVisible)
+        if decision.loadOlder { Task { await store.loadOlder() } }
+        if decision.loadNewer { Task { await store.loadNewer() } }
     }
 
     // MARK: scrollTo mapping
@@ -197,6 +200,60 @@ struct HistoryStreamView: View {
         case .center: return .center
         case .top: return .top
         case .bottom: return .bottom
+        }
+    }
+}
+
+/// docs §4 "The scroll-provenance gate": turn what the platform reports into the four events
+/// `ScrollProvenance` understands. This modifier is the *only* place a scroll is classified.
+///
+/// Two sources, because neither alone covers the model:
+///
+/// * a **`DragGesture(minimumDistance: 0)` in `simultaneousGesture`** — it does not interfere
+///   with the scroll view's own panning, it fires on every finger move (so the gate re-arms
+///   immediately after we close it for a programmatic scroll, e.g. the re-anchor after a
+///   prepend), and its `onEnded` covers "the drag stopped dead", the ending that has no
+///   momentum callback at all (§4, failure mode 2). This is the whole gate on iOS 17.
+/// * **`onScrollPhaseChange` (iOS 18+)** for the coast: `.decelerating` is momentum the user
+///   caused and must keep paging, `.idle` ends it, and `.animating` is *our* scroll — the one
+///   case a momentum-only heuristic gets exactly wrong (pitfall #21).
+///
+/// On iOS 17 the flag is cleared when the finger lifts, so a flick's momentum does not page;
+/// the user reaching an edge and dragging again does. That is the safe direction to degrade in.
+private struct ScrollProvenanceGate: ViewModifier {
+    let store: HistoryStore
+    /// Re-run the paging decision after an event that may have opened the gate.
+    let recheck: () -> Void
+
+    func body(content: Content) -> some View {
+        let dragged = content.simultaneousGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    store.noteScroll(.dragBegan)
+                    recheck()          // the sentinel may already be on screen
+                }
+                .onEnded { _ in store.noteScroll(.dragEnded) }
+        )
+        if #available(iOS 18.0, *) {
+            return AnyView(dragged.onScrollPhaseChange { _, phase in
+                switch phase {
+                case .interacting:
+                    store.noteScroll(.dragBegan)
+                case .decelerating:
+                    store.noteScroll(.momentumBegan)
+                    recheck()
+                case .idle:
+                    store.noteScroll(.momentumEnded)
+                case .animating:
+                    store.noteScroll(.programmaticScroll)
+                case .tracking:
+                    break              // finger down, list not moving yet
+                @unknown default:
+                    break
+                }
+            })
+        } else {
+            return AnyView(dragged)
         }
     }
 }

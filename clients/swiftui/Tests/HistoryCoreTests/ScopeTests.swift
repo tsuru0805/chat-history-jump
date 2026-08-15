@@ -56,23 +56,57 @@ final class ScopeTests: XCTestCase {
 
     // MARK: scope switching
 
-    /// Rule 2: switching scope displays the other box; no cursor is copied across, and the
-    /// destination box starts its own generation.
-    func testScopeSwitchShowsTheOtherBoxAndCopiesNoCursor() async {
+    /// Rule 2, literally: `setScope` assigns `scope` and mutates **nothing** else — no query
+    /// copied into the other box, no box cleared, no refetch, no generation bumped. (Bumping
+    /// the leaving box's generation is the actively harmful one: its in-flight request could
+    /// then never clear its own `loading`, per rule 5.)
+    func testSetScopeMutatesNothingButScope() async {
         await runConversationSearch()
+        await store.loadDays()
+        await store.loadGlobalDays()
         XCTAssertEqual(store.searchConv.hits.count, 2)
-        XCTAssertEqual(store.searchConv.beforeSeq, 5)
-        let globalGenBefore = store.searchAll.gen
+
+        let conv = store.searchConv, all = store.searchAll
+        let daysConv = store.daysConv, daysAll = store.daysAll
+        let calls = api.searchCalls.count
 
         store.setScope(.all)
-
         XCTAssertEqual(store.scope, .all)
+        XCTAssertEqual(store.searchConv, conv)               // whole boxes, gens included
+        XCTAssertEqual(store.searchAll, all)
+        XCTAssertEqual(store.daysConv, daysConv)
+        XCTAssertEqual(store.daysAll, daysAll)
+        XCTAssertEqual(api.searchCalls.count, calls, "entering a box must not refetch it")
         XCTAssertTrue(store.displayedSearch.hits.isEmpty)     // the global box is still empty
-        XCTAssertNil(store.searchAll.cursor)
-        XCTAssertGreaterThan(store.searchAll.gen, globalGenBefore)
-        XCTAssertEqual(store.searchAll.query, "lighthouse")   // the typed query follows the user
-        XCTAssertEqual(store.searchConv.hits.count, 2)        // the other box is untouched
-        XCTAssertEqual(store.searchConv.beforeSeq, 5)
+        XCTAssertTrue(store.displayedSearch.query.isEmpty)    // …and has its own (empty) query
+
+        store.setScope(.conversation)
+        XCTAssertEqual(store.searchConv, conv)               // and back, still untouched
+        XCTAssertEqual(store.searchAll, all)
+        XCTAssertEqual(api.searchCalls.count, calls)
+    }
+
+    /// Rule 2 again, from the other end: a debounced request belonging to the box being left
+    /// stays armed and lands in its own box. "Stale" is per box, never across boxes.
+    func testAPendingRequestSurvivesAScopeSwitchAndLandsInItsOwnBox() async {
+        store.setQuery("lighthouse")                          // conversation box, debounce armed
+        store.setScope(.all)
+        store.setQuery("bakery")                              // global box, its own debounce
+
+        // Two independent timers, one per box: the switch cancelled neither.
+        let armed = scheduler.pending(delay: store.debounce)
+        XCTAssertEqual(armed.count, 2)
+        for work in armed {                                   // fire one at a time, await each
+            work.fired = true
+            work.body()
+            await store.searchTask?.value
+        }
+
+        XCTAssertEqual(store.searchConv.query, "lighthouse")
+        XCTAssertEqual(store.searchAll.query, "bakery")
+        XCTAssertEqual(Set(api.searchCalls.map(\.query)), ["lighthouse", "bakery"])
+        XCTAssertFalse(store.searchConv.loading, "the box being left kept its loading flag")
+        XCTAssertFalse(store.searchAll.loading)
     }
 
     func testEachBoxKeepsItsOwnResultsAcrossScopeRoundTrip() async {
@@ -174,6 +208,62 @@ final class ScopeTests: XCTestCase {
         XCTAssertFalse(store.daysAll.list.isEmpty)
         XCTAssertEqual(store.searchAll.hits, globalHits)           // rule 4: hit list survives
         XCTAssertEqual(store.searchConv.hits.count, 0)             // never populated here
+    }
+
+    /// Rule 4 / pitfall #23, walked exactly as a user reaches it: search in `demo`, switch to
+    /// "All chats", tap a hit in another conversation, switch back to "This chat" — `demo`'s
+    /// hits are still on screen (that is deliberate, #18) and the list's load-more fires on
+    /// `onAppear`. It must not send `demo`'s `before_seq` to `trip-planning`.
+    func testTheConversationCursorCannotLeakIntoAnotherConversationViaAScopeRoundTrip() async {
+        await runConversationSearch()
+        XCTAssertEqual(store.searchConv.cid, "demo")          // tagged with where it came from
+        XCTAssertEqual(store.searchConv.beforeSeq, 5)
+        XCTAssertTrue(store.canLoadMoreConversationHits)
+
+        await runGlobalSearch()                               // scope out…
+        await store.jumpToHit(Fixture.hit("trip-planning", 1))  // …jump into another conversation
+        store.setScope(.conversation)                         // …and back
+
+        XCTAssertEqual(store.cid, "trip-planning")
+        XCTAssertEqual(store.displayedSearch.hits.map(\.seq), [9, 5])   // still shown (#18)
+        XCTAssertEqual(store.searchConv.cid, "demo")
+        XCTAssertFalse(store.canLoadMoreConversationHits)
+
+        let before = api.searchCalls.count
+        await store.searchLoadMore()
+
+        XCTAssertEqual(api.searchCalls.count, before,
+                       "paged conversation demo's before_seq against trip-planning (#23)")
+        XCTAssertFalse(store.searchConv.loading)
+    }
+
+    /// The way out of that block is re-running the query, which re-tags the box against the
+    /// conversation that is now open — then paging is allowed again, with *its* cursor.
+    func testReRunningTheQueryInTheNewConversationReTagsTheBoxAndUnblocksPaging() async {
+        await runConversationSearch()
+        await store.jumpToHit(Fixture.hit("trip-planning", 1))
+        XCTAssertFalse(store.canLoadMoreConversationHits)
+
+        await runConversationSearch()                         // same text, new conversation
+        XCTAssertEqual(api.searchCalls.last?.cid, "trip-planning")
+        XCTAssertNil(api.searchCalls.last?.beforeSeq)         // a fresh first page, no cursor
+        XCTAssertEqual(store.searchConv.cid, "trip-planning")
+        XCTAssertTrue(store.canLoadMoreConversationHits)
+
+        await store.searchLoadMore()
+        XCTAssertEqual(api.searchCalls.last?.cid, "trip-planning")
+        XCTAssertEqual(api.searchCalls.last?.beforeSeq, 5)
+    }
+
+    /// An explicit conversation switch drops the per-conversation hits *and* their tag, so the
+    /// box cannot page before it has been re-filled.
+    func testAnExplicitSwitchAlsoDropsTheHitListsConversationTag() async {
+        await runConversationSearch()
+        store.setQuery("")                                    // no re-run on the switch
+        await store.open("recipes")
+
+        XCTAssertTrue(store.searchConv.cid.isEmpty)
+        XCTAssertFalse(store.canLoadMoreConversationHits)
     }
 
     /// Rule 4: the conversation comes from the hit, not from "whatever is open".

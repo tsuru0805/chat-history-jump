@@ -34,7 +34,7 @@ xcrun simctl install "$UDID" build/Build/Products/Debug-iphonesimulator/ChatHist
 xcrun simctl launch "$UDID" dev.chathistoryjump.app
 ```
 
-Tests (40 of them, `HistoryCoreTests`):
+Tests (70 of them, `HistoryCoreTests`):
 
 ```sh
 xcodebuild -project ChatHistoryJump.xcodeproj -scheme ChatHistoryJump \
@@ -65,6 +65,7 @@ for `localhost` / `127.0.0.1` (`NSAllowsLocalNetworking` + `NSExceptionDomains`)
 | §2 `open`, `jumpTo`, `loadOlder/Newer`, search, days | same file, one method each, in the doc's order |
 | §3 generations | `gen`, `searchConv.gen`, `searchAll.gen`, `daysConv.gen`, `daysAll.gen`; every response checks its own before touching state |
 | §4 settle by quiet period | `layoutChanged()` / `settleFired()` + the injected `WorkScheduler` (`Scheduler.swift`); the view feeds it content-size changes, `onChange(of: rows)` and row `onAppear`, and performs the one platform call, `proxy.scrollTo(id, anchor:)` |
+| §4 the scroll-provenance gate | `HistoryCore/ScrollProvenance.swift` (`userDriving` + `decide`), reached through `HistoryStore.noteScroll` / `pagingDecision`; the view classifies events only (`ScrollProvenanceGate` in `HistoryStreamView.swift`) |
 | §5 replace on jump, merge on page | `jumpTo` assigns `resp.messages`; `loadOlder/Newer` concat + `dropKnown` |
 | §6 keep the viewport | `HistoryStore.prependTick` / `prependAnchorSeq` → `HistoryStreamView.keepViewport(_:)` (see below) |
 | §7 day headers | `HistoryCore/DayKeys.swift` (`DayKeyer`, `StreamRows.build`) |
@@ -107,6 +108,41 @@ Two related traps, both of which produced a list that ran away to the beginning 
 * **Give the sentinel a stable identity.** `Group { if loadingOlder { ProgressView() } else { … } }`
   with `.onAppear` on the outside re-creates the view when the flag flips back, fires `onAppear`
   again and pages forever. The spinner is a sibling *above* the sentinel, not the sentinel.
+
+## Who is scrolling — the provenance gate (§4)
+
+Paging is gated on one boolean, `ScrollProvenance.userDriving`, and the decision itself
+(`decide(_ edges:)`) is a pure function in `HistoryCore`, so it is unit-tested rather than
+eyeballed in a simulator. The view classifies platform events and asks; it owns no part of the
+rule, and **nothing about a landing can page**: `open`, `jumpTo`, the settle correction and the
+re-anchor after a prepend all close the gate before they scroll, and the settle step does not
+look at the edges at all.
+
+Two event sources feed it, because on this platform neither covers the model alone:
+
+* `DragGesture(minimumDistance: 0)` in `simultaneousGesture` — it does not disturb the scroll
+  view's own panning, fires on every finger move (so the gate re-arms right after we close it
+  for a programmatic scroll), and its `onEnded` covers the ending that produces no momentum
+  callback at all: a drag that stops dead. This is the whole gate on iOS 17.
+* `onScrollPhaseChange` (iOS 18+) for the coast: `.decelerating` is momentum the user caused
+  and keeps paging, `.idle` ends it, and `.animating` is *our* scroll — the one case a
+  momentum-only heuristic gets exactly backwards (pitfall #21).
+
+On iOS 17 the flag clears when the finger lifts, so a flick's momentum does not page and the
+user pages by dragging at the edge; that is the safe direction to degrade in.
+
+## Two search boxes, and what the scope control does (§8 rule 2)
+
+`setScope` assigns `scope` and nothing else — it is display-only, literally. The two boxes keep
+their own query text, hits, cursor, generation, `loading` and `error`; a pending debounce in the
+box you leave stays armed and its response lands where it belongs. So switching to "All chats"
+shows an empty field until you type: the global box has its own query. (Copying the query across
+looks helpful and is how the per-conversation cursor leaks — see below.)
+
+`search.conv` is tagged with the `cid` it was fetched for. After a cross-conversation jump the
+hit list stays on screen (that is deliberate — docs pitfall #18), but its `before_seq` belongs to
+the conversation it was searched in, so `searchLoadMore()` refuses to page until the query is
+re-issued against the open conversation (`canLoadMoreConversationHits`, pitfall #23).
 
 ## Day keys (§7) and DST
 
