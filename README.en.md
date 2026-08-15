@@ -21,7 +21,7 @@ discover. They have nothing to do with our system, or yours — only with the sh
 "chat log + search + jump". So we extracted it.
 
 ```
-                 GET /search?q=          GET /days               GET /context?anchor_seq=
+      /conversations/{cid}/search    …/{cid}/days            …/{cid}/context?anchor_seq=
                  ┌──────────────┐        ┌───────────┐           ┌──────────────────────┐
   SQLite ──────▶ │ hit list     │        │ days that │           │ N rows around an     │
   messages       │ 3-part       │        │ have msgs │           │ anchor, continuous   │
@@ -31,16 +31,17 @@ discover. They have nothing to do with our system, or yours — only with the sh
                         │ tap hit               │ tap day                     │ open / page
                         └───────────────────────┴────────────► jumpTo(seq) ◄─┘
                                                      client state machine (docs/client-algorithm.md)
+     (global variants: GET /search and GET /days without the cid prefix; hits carry conversation_id)
 ```
 
 ## What's in the box
 
 | path | contents |
 |---|---|
-| [`server/`](server/) | Python reference backend (FastAPI + SQLite, no business dependencies). Minimal schema, three endpoints, pluggable `visible_text` hook, demo seed, 53 tests |
+| [`server/`](server/) | Python reference backend (FastAPI + SQLite, no business dependencies). Minimal schema, the read endpoints (per conversation + across conversations), pluggable `visible_text` hook, demo seed, 65 tests |
 | [`docs/api.md`](docs/api.md) | The endpoint contract, field by field |
 | [`docs/client-algorithm.md`](docs/client-algorithm.md) | **The client algorithm** as platform-neutral pseudo-code: generations, settle-by-quiet-period landing, replace-on-jump / merge-on-page, re-entrancy guards, viewport keeping, day headers. Port it to Flutter / Compose / macOS / a TUI |
-| [`docs/pitfalls.md`](docs/pitfalls.md) | **14 pitfalls**, 8 server-side + 6 client-side. Read before borrowing |
+| [`docs/pitfalls.md`](docs/pitfalls.md) | **18 pitfalls**: server-side (+2 the reviewers caught), client-side, and multi-conversation. Read before borrowing |
 | [`clients/web/`](clients/web/) | Vite + React + TypeScript, PWA (installable, offline shell) |
 | [`clients/expo/`](clients/expo/) | Expo / React Native, `FlatList` |
 | [`clients/swiftui/`](clients/swiftui/) | SwiftUI, iOS 17+, `ScrollViewReader` + `LazyVStack` |
@@ -58,9 +59,10 @@ Server (Python ≥ 3.10):
 cd server
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
-python -m chat_history_jump seed  --db demo.db          # a month of demo chat, deliberately containing every pitfall shape
-python -m chat_history_jump serve --db demo.db --tz Asia/Tokyo --day-start-hour 4
-# → http://127.0.0.1:8890  (/health /conversations /conversations/demo/search?q=lighthouse ...)
+python -m chat_history_jump seed  --db demo.db --tz Asia/Tokyo   # a month of demo chat, deliberately containing every pitfall shape
+python -m chat_history_jump serve --db demo.db --tz Asia/Tokyo --day-start-hour 4 \
+    --cors-origin http://localhost:5173        # CORS is off by default; the web client needs this
+# → http://127.0.0.1:8890  (/health /conversations /search?q=lighthouse ...)
 ```
 
 Clients (pick any; all default to `http://127.0.0.1:8890`):
@@ -72,23 +74,29 @@ open clients/swiftui/ChatHistoryJump.xcodeproj  # Xcode → iPhone simulator
 ```
 
 Then run the acceptance script (identical for all three, see
-[algorithm §8](docs/client-algorithm.md#8-what-the-reference-clients-verify)): open →
+[algorithm §9](docs/client-algorithm.md#9-what-the-reference-clients-verify)): open →
 lands at the bottom → search `lighthouse 🌊` → tap the second hit, it is centred and
 highlighted → scroll up past the archive boundary, no duplicates, no jump → the calendar
 marks days with messages, tap one, land on its first line → change the query while a
 request is in flight, no stale flash → switch conversation, the old anchor never yanks the
 new stream.
 
-## The three endpoints (full contract: [docs/api.md](docs/api.md))
+## The endpoints (full contract: [docs/api.md](docs/api.md))
 
 | endpoint | purpose | key rules |
 |---|---|---|
-| `GET /conversations/{cid}/search?q=&limit=&before_seq=` | keyword hits, newest first, cursor paging | text ships as **three runs** `snippet_before / snippet_match / snippet_after`, **no offsets**; `has_more` counts true hits; empty / >100-char `q` → 400 |
-| `GET /conversations/{cid}/days` | calendar data | `[{day, count, first_seq}]`; `day` computed server-side with `tz` + `day_start_hour`; `first_seq` by seq, not by time |
+| `GET /conversations/{cid}/search?q=&limit=&before_seq=` | keyword hits in one conversation, newest first, cursor paging | text ships as **three runs** `snippet_before / snippet_match / snippet_after`, **no offsets**; `has_more` counts true hits; empty / >100-char `q` → 400 |
+| `GET /conversations/{cid}/days` | calendar data for one conversation | `[{day, count, first_seq}]`; `day` computed server-side with `tz` + `day_start_hour`; `first_seq` by seq, not by time |
 | `GET /conversations/{cid}/context?anchor_seq=&before=&after=` | a window around an anchor | anchor omitted = newest; missing anchor snaps to the nearest (ties → older); **ignores the archive boundary**; `has_more_*` both ways |
+| `GET /search?q=&limit=&cursor=` | hits **across conversations** | newest first by `(created_at, id)`; opaque cursor; every hit carries its `conversation_id` |
+| `GET /days` | calendar **across conversations** | per day, which conversations were active and each one's `first_seq` |
 
-One cursor, one anchor: `seq` (monotonic within a conversation, gaps allowed). Never `id`
-(global) and never `created_at` (clock adjustments, same-second writes).
+**Apps with one conversation per topic are covered too**: search and the calendar have
+global variants, while `context` stays per conversation — `seq` only means something
+inside one conversation, so a global hit is a `(conversation_id, seq)` pair and tapping it
+switches conversation, then jumps. Inside a conversation there is one cursor and one
+anchor: `seq` (monotonic, gaps allowed). Never `id` (global) and never `created_at`
+(clock adjustments, same-second writes).
 
 ## The `visible_text` hook: the only text path
 
@@ -123,7 +131,8 @@ Full list in [docs/pitfalls.md](docs/pitfalls.md); the ones that hurt most:
    return `hits: [], has_more: false` — the reader is told there is nothing older while
    the real hits sit right below. Find the (limit+1)-th *real* hit before saying yes.
 5. **Which day is 01:30?** Configurable `day_start_hour` and `tz`, arithmetic on the
-   server, client renders strings only.
+   server, client renders strings only — and convert to the zone *before* shifting the
+   wall clock, or DST days land on the wrong date.
 6. **Land by quiet period, not by counting callbacks.** Virtualised lists mount in
    batches; "scroll once" lands on wherever the mounted tail was. Generation for identity,
    160 ms without layout change for termination, release on paging entry, cancel the

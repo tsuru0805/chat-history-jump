@@ -43,6 +43,11 @@ and in the right zone (`tz`), do the arithmetic on the server, and have the clie
 render the strings the server produced. If the client re-derives days from `created_at`
 with its own idea of "day", the calendar and the stream disagree.
 
+And do it in the right **order**: convert the timestamp to the zone *first*, then move the
+wall clock back by `day_start_hour`. Subtracting `day_start_hour * 3600` from the epoch
+before converting looks equivalent and is wrong on DST days — with a 04:00 boundary,
+New York's 2026-03-08 04:00 lands on March 7, because that day is only 23 hours long.
+
 ### 6. "First message of the day" is by `seq`, not by time
 Two rows in the same second, or a clock adjustment, and `ORDER BY created_at` puts the
 reply before the question. `seq` is the conversation order the reader expects; use
@@ -59,6 +64,16 @@ If your log keeps rejected drafts / regenerated answers as extra rows, filter th
 (`status = 'completed'`) in **all three** endpoints, and make anchor resolution snap past
 them — an anchor pointing at a superseded row must resolve to a completed neighbour,
 not 404, not the draft.
+
+### 8b. Two more the reviewers caught
+Neither is exotic, both are one-liners, both were in our first draft:
+
+* **A history API with no auth must not ship wildcard CORS.** "It only listens on
+  localhost" is not a defence — any web page the user visits can then read their entire
+  chat log from the browser. CORS off by default; the operator lists origins explicitly.
+* **Cursors and anchors are attacker-controlled integers.** SQLite takes signed 64-bit;
+  `before_seq=10**30` raises inside the driver and becomes a 500. Bound-check and return
+  400 (same for a malformed opaque cursor).
 
 ## Client side
 
@@ -94,3 +109,31 @@ debounce the *request*, not the input.
 ### 14. Row keys are message ids, never indexes
 Prepending shifts every index; index keys re-mount the whole list, lose scroll position
 and replay animations. Key by `seq` (unique within a conversation) or `id`.
+
+## More than one conversation
+
+### 15. `seq` is meaningless across conversations
+Conversation A's seq 500 and conversation B's seq 500 are unrelated rows. A global hit
+list must be ordered by time on the server and paged with an opaque cursor; a global hit
+is a `(conversation_id, seq)` **pair** to jump to, never a bare seq. Sorting a mixed list
+by seq, or feeding one conversation's seq to another's `context`, silently shows the wrong
+messages — no error anywhere.
+
+### 16. The cursor type follows the scope
+Per-conversation search pages with `before_seq` (int); global search pages with an opaque
+`cursor` (string). Keep the two searches in separate state. Sharing one "cursor" field
+means a scope switch sends a number where a token is expected, and the second page is
+nonsense (or an unexplained 400). Switching scope resets hits + cursor + generation.
+
+### 17. A per-conversation calendar belongs to a conversation id
+Switch conversation while `GET /conversations/A/days` is still in flight and A's day dots
+paint over B's calendar. The day list needs its own generation, bumped on every
+conversation switch, and it must be cleared at switch time — not just overwritten when the
+new response arrives.
+
+### 18. The hit list outlives the stream it launched
+After jumping to a hit the user usually tries the next one, so the results stay on screen —
+possibly listing several conversations. Two consequences: hits must never be merged into
+the stream's message list, and the `conversation_id` of a hit must be read when it is
+tapped, not captured when the list was rendered (it may have been rendered while a
+different conversation was open).

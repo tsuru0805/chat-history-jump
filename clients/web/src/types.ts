@@ -25,6 +25,9 @@ export interface ContextResponse {
 }
 
 export interface SearchHit {
+  /** Which conversation this hit lives in. Present in both search endpoints; a hit is
+   *  a (conversation_id, seq) pair — seq alone means nothing across conversations. */
+  conversation_id: string
   seq: number
   id: number
   role: string
@@ -35,16 +38,38 @@ export interface SearchHit {
   snippet_after: string
 }
 
+/** GET /conversations/{cid}/search — cursor is an int seq. */
 export interface SearchResponse {
   hits: SearchHit[]
   has_more: boolean
   next_before_seq: number | null
 }
 
+/** GET /search (all conversations) — cursor is an opaque string, pass back verbatim. */
+export interface GlobalSearchResponse {
+  hits: SearchHit[]
+  has_more: boolean
+  next_cursor: string | null
+}
+
 export interface Day {
   day: string // YYYY-MM-DD in the server's zone; render as-is
   count: number
   first_seq: number
+}
+
+/** One conversation's slice of a global calendar day. */
+export interface DayConversation {
+  conversation_id: string
+  count: number
+  first_seq: number
+}
+
+/** GET /days (all conversations). */
+export interface GlobalDay {
+  day: string
+  count: number
+  conversations: DayConversation[]
 }
 
 export interface Health {
@@ -65,5 +90,7 @@ export interface Api {
     cid: string,
     params: { q: string; limit: number; before_seq?: number },
   ): Promise<SearchResponse>
+  searchAll(params: { q: string; limit: number; cursor?: string }): Promise<GlobalSearchResponse>
   days(cid: string): Promise<Day[]>
+  daysAll(): Promise<GlobalDay[]>
 }

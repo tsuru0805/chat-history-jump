@@ -186,7 +186,67 @@ dayKey(created_at) = date( (created_at - dayStartHour*3600) in tz )
 Only the *label* is derived client-side; which days exist and where they start
 (`first_seq`) always comes from `GET days`.
 
-## 8. What the reference clients verify
+## 8. Apps with more than one conversation
+
+Everything above describes one stream. Two product shapes exist and the algorithm covers
+both with the same code:
+
+* **one long-running conversation** (a companion, an assistant you keep talking to): the
+  conversation id never changes; the global endpoints are unused.
+* **one conversation per topic** (ChatGPT-style): "find in history" must look in every
+  thread, so search and the calendar go global while the stream stays per conversation —
+  `seq` only means something inside one conversation.
+
+### State
+
+```
+cid                 currently open conversation (null before the first jump, if you open on search)
+scope               'conversation' | 'all'     -- which search/calendar the UI is showing
+search.cursor       string|null when scope='all'  (opaque; from next_cursor)
+                    int|null    when scope='conversation' (before_seq)
+```
+
+`gen` still guards the stream. **Switching `cid` bumps `gen`** exactly like a jump does —
+that is what stops a page of conversation A from landing in conversation B's stream, and
+what makes a pending anchor from A harmless.
+
+### Operations that change
+
+```
+searchAll(q)        GET /search?q=&limit=&cursor=      -- hits carry conversation_id
+daysAll()           GET /days                          -- day -> [{conversation_id, count, first_seq}]
+
+jumpTo(conversationId, seq, mode):
+    if conversationId != cid:
+        cid = conversationId          -- switch first
+        days.gen += 1; days.list = [] -- the per-conversation calendar belonged to the old cid
+    gen += 1; g = gen                 -- one bump covers switch + jump
+    ... exactly as §2 jumpTo from here (GET context?anchor_seq=..) ...
+```
+
+Tapping a global hit is `jumpTo(hit.conversation_id, hit.seq, 'center')`; tapping a
+conversation inside a global calendar day is `jumpTo(c.conversation_id, c.first_seq, 'top')`.
+The search results and the calendar are **not** cleared by the jump — the user usually
+wants to try the next hit, which may live in yet another conversation.
+
+### Rules
+
+1. **Never compare `seq` across conversations.** Sort global results by `created_at`
+   (the server already does) and page them with the opaque `cursor`, never with a seq.
+2. **The cursor type follows the scope.** Keep the two searches in separate state, or a
+   scope switch will send `before_seq=<number>` to `/search` (which wants a string cursor)
+   and page nonsense. Switching scope resets hits + cursor + generation.
+3. **The per-conversation calendar belongs to a `cid`.** Bump `days.gen` and drop the list
+   on every conversation switch, or a slow `/conversations/A/days` response paints day dots
+   for A over conversation B.
+4. **A hit list can outlive its stream.** Because hits stay on screen after a jump, they
+   must never be merged into the stream, and a hit's `conversation_id` must be read at tap
+   time (not captured once when the list rendered under a different `cid`).
+
+The reference clients show scope as a segmented control ("This chat" / "All chats") that is
+disabled when the backend only has one conversation.
+
+## 9. What the reference clients verify
 
 Each shipped client is checked against the demo database with the same script:
 
@@ -198,4 +258,9 @@ Each shipped client is checked against the demo database with the same script:
 4. open calendar → days with messages are marked; tap a day → stream shows that day's
    first message at the top;
 5. type a new query while a request is in flight → no stale results flash;
-6. switch conversation → old anchor never yanks the new stream.
+6. switch conversation → old anchor never yanks the new stream;
+7. switch search scope to "all chats", search `lighthouse` → hits from several
+   conversations; tap one in a different conversation → the stream switches conversation
+   and lands on that message; the hit list survives the jump;
+8. open the global calendar → a day lists the conversations active that day; tap one →
+   that conversation opens on its first message of the day.

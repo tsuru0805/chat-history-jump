@@ -3,6 +3,8 @@ import type {
   ContextResponse,
   Conversation,
   Day,
+  GlobalDay,
+  GlobalSearchResponse,
   Health,
   SearchResponse,
 } from './types'
@@ -42,6 +44,9 @@ export function createApi(base: string = API_BASE): Api {
       (await getJson<{ conversations: Conversation[] }>(`${base}/conversations`)).conversations,
     context: (cid, params) => getJson<ContextResponse>(`${conv(cid)}/context${qs(params)}`),
     search: (cid, params) => getJson<SearchResponse>(`${conv(cid)}/search${qs(params)}`),
+    // Cross-conversation search: `cursor` is opaque, sent back exactly as received.
+    searchAll: (params) => getJson<GlobalSearchResponse>(`${base}/search${qs(params)}`),
     days: async (cid) => (await getJson<{ days: Day[] }>(`${conv(cid)}/days`)).days,
+    daysAll: async () => (await getJson<{ days: GlobalDay[] }>(`${base}/days`)).days,
   }
 }
