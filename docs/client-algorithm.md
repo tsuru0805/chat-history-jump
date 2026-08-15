@@ -8,35 +8,53 @@ document, typed out.
 ## 1. State
 
 ```
-cid              conversation id
-gen              integer, "generation" of the stream (see §3)
-messages         list sorted by seq ascending, unique by seq
-hasMoreBefore    bool
-hasMoreAfter     bool
-loadingOlder     bool   (re-entrancy guard)
-loadingNewer     bool
-pendingAnchor    { seq, gen, mode } | null   -- row to land on once layout settles
+stream
+  cid            conversation id currently displayed
+  gen            integer, "generation" of the stream (see §3)
+  messages       list sorted by seq ascending, unique by seq
+  hasMoreBefore  bool
+  hasMoreAfter   bool
+  loadingOlder   bool   (re-entrancy guard)
+  loadingNewer   bool
+  pendingAnchor  { seq, gen, mode } | null   -- row to land on once layout settles
                                              -- mode: 'center' (search hit) | 'top' (day) | 'bottom' (open)
-search           { query, hits, hasMore, cursor, gen, loading }
-days             { list, gen, loading }
-tz, dayStartHour from GET /health (for day headers, §7)
+search.conv      { gen, query, hits, hasMore, beforeSeq: int|null,    loading }
+days.conv        { gen, cid, list }
+tz, dayStartHour, prefilter   from GET /health (day headers §7; prefilter is informational)
 ```
+
+Apps with more than one conversation add two more boxes — `search.all` and `days.all`,
+paged by an opaque cursor instead of `beforeSeq` — and a `scope` flag choosing which pair
+the UI shows. They are laid out in §8; everything in §2-§7 below is written for
+`search.conv` / `days.conv` and applies unchanged to the global boxes.
+
+For brevity §2-§7 write `gen`, `messages`, `search`, `days` for `stream.gen`,
+`stream.messages`, `search.conv`, `days.conv`.
 
 Constants used by the reference clients: `PAGE = 40`, `DEBOUNCE_MS = 300`,
 `QUIET_MS = 160`.
 
 ## 2. Operations
 
-### open(cid)
+### open(cid)            -- first load, and an explicit conversation switch from the chat list
 ```
 gen += 1; g = gen
-messages = []; flags = false; pendingAnchor = null
-resp = GET context?before=PAGE&after=0            -- anchor omitted = newest
+messages = []; loadingOlder = loadingNewer = false; pendingAnchor = null
+cancel any settle timer (§4)
+if cid changed:
+    days.conv.gen += 1; days.conv.list = []; days.conv.cid = cid    -- the old calendar was A's
+    search.conv.gen += 1; search.conv.hits = []; search.conv.beforeSeq = null
+                                        -- per-conversation hits were A's too; re-run the query
+                                        -- against the new cid if the search box is non-empty.
+                                        -- search.all / days.all are NOT touched (§8)
+resp = GET /conversations/{cid}/context?before=PAGE&after=0    -- anchor omitted = newest
 if g != gen: return                               -- user already moved on
 messages = resp.messages
 hasMoreBefore = resp.has_more_before; hasMoreAfter = resp.has_more_after
 pendingAnchor = { seq: resp.anchor_seq, gen: g, mode: 'bottom' }
 ```
+A jump that happens to change conversation (§8 `jumpTo`) keeps both hit lists — the user is
+working through results. An explicit switch from the chat list is the case above.
 
 ### jumpTo(seq, mode)      -- from a search hit ('center') or a calendar day ('top')
 ```
@@ -153,6 +171,12 @@ Rules that came from bugs, in order of discovery:
 `scrollTo(seq, mode)` is the only platform-specific call: `'center'` puts the row
 mid-viewport, `'top'` at the top, `'bottom'` scrolls to the end.
 
+**`mode` is a request, not a promise.** Near either end of the list — or in a conversation
+shorter than the viewport — the scroll clamps and the row simply cannot sit in the middle.
+That is correct behaviour, not a landing failure. The property to assert (in tests, and in
+your head) is *the anchor row is fully visible*, plus *as close to `mode`'s position as
+clamping allows* — never an exact offset.
+
 ## 5. Replace on jump, merge on page
 
 `jumpTo` replaces the list instead of merging the new window into the old one. Merging is
@@ -193,9 +217,19 @@ dayKey = date( local - dayStartHour hours of WALL CLOCK )
 
 Order matters, and it is the same trap the server has (pitfall #5): subtracting
 `dayStartHour * 3600` from the epoch *before* converting is wrong on DST days, because
-those days are 23 or 25 hours long. Use the platform's calendar arithmetic
-(`date.setHours(h - dayStartHour)` in JS, `Calendar.date(byAdding: .hour, value: -dayStartHour)`
-in Swift), not epoch subtraction.
+those days are 23 or 25 hours long. Use calendar arithmetic on the **wall clock in `tz`**,
+not epoch subtraction:
+
+* **Browser / React Native**: a `Date` cannot be built "in" an arbitrary zone, so
+  `d.setHours(...)` only works if the runtime zone happens to equal `tz` — do not rely on
+  it. Read the wall-clock fields with `Intl.DateTimeFormat(locale, { timeZone: tz, … })`
+  `.formatToParts()`, then shift the date fields yourself (subtract a day when
+  `hour < dayStartHour`).
+* **Swift**: `var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(identifier: tz)!`
+  then `cal.date(byAdding: .hour, value: -dayStartHour, to: local)`.
+
+Check it against a 23-hour day: with `tz = America/New_York`, `dayStartHour = 4`, a message
+at 04:30 local on 2026-03-08 belongs to **2026-03-08**; epoch subtraction says 03-07.
 
 Only the *label* is derived client-side; which days exist and where they start
 (`first_seq`) always comes from `GET days`.
@@ -215,12 +249,13 @@ both with the same code:
 
 ```
 stream   { cid, gen, messages, hasMoreBefore, hasMoreAfter, loadingOlder, loadingNewer, pendingAnchor }
-search   { scope: 'conversation' | 'all' }          -- which one the UI is showing
-  .conv  { gen, query, hits, hasMore, beforeSeq:int|null,  loading }
+scope    'conversation' | 'all'                     -- which search + calendar the UI shows
+search
+  .conv  { gen, query, hits, hasMore, beforeSeq:int|null,  loading }   -- §1's search.conv
   .all   { gen, query, hits, hasMore, cursor:string|null,  loading }
 days
-  .conv  { gen, cid, list }        -- from GET /conversations/{cid}/days
-  .all   { gen, list }             -- from GET /days
+  .conv  { gen, cid, list, loading }   -- from GET /conversations/{cid}/days
+  .all   { gen, list, loading }        -- from GET /days
 ```
 
 The two searches and the two calendars are **separate state**, because their cursors are
@@ -305,6 +340,9 @@ when the backend has only one conversation.
 
 Each shipped client is checked against the demo database with the same script:
 
+(Judge landing by "the anchor row is fully visible and as near `mode` as clamping allows",
+never by an exact pixel offset — see §4.)
+
 1. open → lands at the bottom, newest row visible;
 2. search `lighthouse 🌊` → hit list shows three-run snippets with the emoji intact,
    tap the second hit → stream jumps, that row is centered and highlighted;
@@ -314,8 +352,10 @@ Each shipped client is checked against the demo database with the same script:
    first message at the top;
 5. type a new query while a request is in flight → no stale results flash;
 6. switch conversation → old anchor never yanks the new stream;
-7. switch search scope to "all chats", search `lighthouse` → hits from several
-   conversations; tap one in a different conversation → the stream switches conversation
-   and lands on that message; the hit list survives the jump;
+7. switch search scope to "all chats", search `bakery` (mixes `demo` and `trip-planning`
+   within the first page; plain `lighthouse` returns eleven `demo` hits before the first
+   other conversation) → hits from several conversations, each labelled with its
+   conversation; tap one in a different conversation → the stream switches conversation and
+   lands on that message; the hit list survives the jump;
 8. open the global calendar → a day lists the conversations active that day; tap one →
    that conversation opens on its first message of the day.
