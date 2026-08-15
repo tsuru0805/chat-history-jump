@@ -1,12 +1,16 @@
 import Foundation
 
-/// Day-header derivation, docs/client-algorithm.md §7:
+/// Day-header derivation, docs/client-algorithm.md §7. `tz` and `dayStartHour` come from
+/// `GET /health` so the divider in the stream and the calendar day the user tapped agree
+/// (pitfalls #5). Only the *label* is derived here; which days exist and where they start
+/// always comes from `GET /days`.
 ///
-///     dayKey(created_at) = date( (created_at - dayStartHour*3600) in tz )
-///
-/// `tz` and `dayStartHour` come from `GET /health` so the divider in the stream and the
-/// calendar day the user tapped agree (pitfalls #5). Only the *label* is derived here;
-/// which days exist and where they start always comes from `GET /days`.
+/// The order matters (pitfalls #5): convert to the zone **first**, then move the *wall clock*
+/// back by `dayStartHour`. §7 writes the formula as
+/// `date((created_at - dayStartHour*3600) in tz)`, which is the same thing on every day except
+/// a DST transition — with a 04:00 boundary, New York's 2026-03-08 04:00 lands on March 7 that
+/// way, while the server (Python wall-clock `datetime - timedelta`) says March 8. We match the
+/// server, since disagreeing with it is the actual bug.
 public struct DayKeyer: Equatable, Sendable {
     public let timeZone: TimeZone
     public let dayStartHour: Int
@@ -22,10 +26,22 @@ public struct DayKeyer: Equatable, Sendable {
         return cal
     }
 
+    /// A fixed-offset calendar used to do arithmetic on a *wall clock* (no DST of its own).
+    private static let wallClock: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        return cal
+    }()
+
     /// `YYYY-MM-DD` key, identical to the server's `days[].day` for the same message.
     public func dayKey(createdAt: Double) -> String {
-        let shifted = Date(timeIntervalSince1970: createdAt - Double(dayStartHour) * 3600)
-        let c = calendar.dateComponents([.year, .month, .day], from: shifted)
+        // 1. the timestamp as a wall clock in `timeZone`
+        let local = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second],
+                                            from: Date(timeIntervalSince1970: createdAt))
+        // 2. that wall clock, re-read on a DST-free calendar, minus dayStartHour
+        guard let pseudo = Self.wallClock.date(from: local) else { return "1970-01-01" }
+        let shifted = pseudo.addingTimeInterval(-Double(dayStartHour) * 3600)
+        let c = Self.wallClock.dateComponents([.year, .month, .day], from: shifted)
         return Self.format(year: c.year ?? 1970, month: c.month ?? 1, day: c.day ?? 1)
     }
 

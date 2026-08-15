@@ -62,6 +62,9 @@ public struct ContextResponse: Codable, Equatable, Sendable {
 }
 
 public struct SearchHit: Codable, Equatable, Hashable, Identifiable, Sendable {
+    /// Carried by both searches (docs/api.md). For a global hit this is the conversation to
+    /// open; it must be read at tap time, never captured when the list rendered (§8 rule 4).
+    public let conversationId: String
     public let seq: Int
     public let globalId: Int
     public let role: String
@@ -73,10 +76,14 @@ public struct SearchHit: Codable, Equatable, Hashable, Identifiable, Sendable {
     public let snippetMatch: String
     public let snippetAfter: String
 
-    public var id: Int { seq }
+    /// `seq` alone is not unique across conversations (§8 rule 1), so list identity is the
+    /// pair. Never compare or sort by this.
+    public var id: String { "\(conversationId)#\(seq)" }
 
-    public init(seq: Int, globalId: Int, role: String, createdAt: Double, archived: Bool,
+    public init(conversationId: String = "", seq: Int, globalId: Int, role: String,
+                createdAt: Double, archived: Bool,
                 snippetBefore: String, snippetMatch: String, snippetAfter: String) {
+        self.conversationId = conversationId
         self.seq = seq
         self.globalId = globalId
         self.role = role
@@ -87,7 +94,23 @@ public struct SearchHit: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.snippetAfter = snippetAfter
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Tolerate a server that omits it on the per-conversation endpoint; the store then
+        // falls back to the open conversation.
+        conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId) ?? ""
+        seq = try c.decode(Int.self, forKey: .seq)
+        globalId = try c.decode(Int.self, forKey: .globalId)
+        role = try c.decode(String.self, forKey: .role)
+        createdAt = try c.decode(Double.self, forKey: .createdAt)
+        archived = try c.decode(Bool.self, forKey: .archived)
+        snippetBefore = try c.decode(String.self, forKey: .snippetBefore)
+        snippetMatch = try c.decode(String.self, forKey: .snippetMatch)
+        snippetAfter = try c.decode(String.self, forKey: .snippetAfter)
+    }
+
     enum CodingKeys: String, CodingKey {
+        case conversationId = "conversation_id"
         case seq
         case globalId = "id"
         case role
@@ -99,6 +122,7 @@ public struct SearchHit: Codable, Equatable, Hashable, Identifiable, Sendable {
     }
 }
 
+/// `GET /conversations/{cid}/search` — cursor is a `seq`.
 public struct SearchResponse: Codable, Equatable, Sendable {
     public let hits: [SearchHit]
     public let hasMore: Bool
@@ -114,6 +138,26 @@ public struct SearchResponse: Codable, Equatable, Sendable {
         case hits
         case hasMore = "has_more"
         case nextBeforeSeq = "next_before_seq"
+    }
+}
+
+/// `GET /search` — cursor is an **opaque string**; pass it back verbatim, never parse it
+/// (docs/api.md "Across conversations", §8 rule 1).
+public struct GlobalSearchResponse: Codable, Equatable, Sendable {
+    public let hits: [SearchHit]
+    public let hasMore: Bool
+    public let nextCursor: String?
+
+    public init(hits: [SearchHit], hasMore: Bool, nextCursor: String?) {
+        self.hits = hits
+        self.hasMore = hasMore
+        self.nextCursor = nextCursor
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case hits
+        case hasMore = "has_more"
+        case nextCursor = "next_cursor"
     }
 }
 
@@ -141,6 +185,49 @@ public struct DayEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
 public struct DaysResponse: Codable, Equatable, Sendable {
     public let days: [DayEntry]
     public init(days: [DayEntry]) { self.days = days }
+}
+
+/// One conversation active on a given day, in the cross-conversation calendar.
+/// Tapping it = `jumpTo(conversation_id, first_seq, .top)`.
+public struct DayConversation: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let conversationId: String
+    public let count: Int
+    /// That conversation's smallest seq on that day — meaningless in any other conversation.
+    public let firstSeq: Int
+
+    public var id: String { conversationId }
+
+    public init(conversationId: String, count: Int, firstSeq: Int) {
+        self.conversationId = conversationId
+        self.count = count
+        self.firstSeq = firstSeq
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case conversationId = "conversation_id"
+        case count
+        case firstSeq = "first_seq"
+    }
+}
+
+/// `GET /days` — a day plus the conversations that were active on it.
+public struct GlobalDayEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let day: String
+    public let count: Int
+    public let conversations: [DayConversation]
+
+    public var id: String { day }
+
+    public init(day: String, count: Int, conversations: [DayConversation]) {
+        self.day = day
+        self.count = count
+        self.conversations = conversations
+    }
+}
+
+public struct GlobalDaysResponse: Codable, Equatable, Sendable {
+    public let days: [GlobalDayEntry]
+    public init(days: [GlobalDayEntry]) { self.days = days }
 }
 
 public struct ConversationSummary: Codable, Equatable, Hashable, Identifiable, Sendable {

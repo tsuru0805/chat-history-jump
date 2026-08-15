@@ -36,11 +36,15 @@ export function dayKey(createdAt: number, tz: string, dayStartHour: number): str
   return `${get('year')}-${get('month')}-${get('day')}`
 }
 
-/** Human label for a day divider, e.g. "Wed, Jul 15, 2026". Input is a YYYY-MM-DD key. */
-export function dayLabel(key: string, locale?: string): string {
+/**
+ * Human label for a day divider, e.g. "Wed, Jul 15, 2026". Input is a YYYY-MM-DD key.
+ * Defaults to en-US so the reference client reads the same everywhere; pass a locale
+ * (or `navigator.language`) if you want the viewer's own formatting.
+ */
+export function dayLabel(key: string, locale = 'en-US'): string {
   const [y, m, d] = key.split('-').map(Number)
   if (!y || !m || !d) return key
-  const k = locale ?? 'default'
+  const k = locale
   let fmt = labelFormatters.get(k)
   if (!fmt) {
     fmt = new Intl.DateTimeFormat(locale, {

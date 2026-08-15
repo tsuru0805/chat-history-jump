@@ -9,7 +9,7 @@ import {
   View,
 } from 'react-native';
 import { timeLabel } from '../dayKey';
-import type { HistoryState, HistoryStore } from '../historyStore';
+import { activeSearch, type HistoryState, type HistoryStore, type Scope } from '../historyStore';
 import { colors, radius } from '../theme';
 import type { SearchHit } from '../types';
 
@@ -29,25 +29,62 @@ export function SearchBar({ store, state, onFocus, onCancel }: BarProps) {
   const inputRef = useRef<TextInput>(null);
   const onChangeText = useCallback((t: string) => store.setQuery(t), [store]);
   return (
-    <View style={styles.bar}>
-      <TextInput
-        ref={inputRef}
-        style={styles.input}
-        defaultValue={state.search.query}
-        onChangeText={onChangeText}
-        onFocus={onFocus}
-        placeholder="Search this conversation"
-        placeholderTextColor={colors.faint}
-        autoFocus
-        autoCorrect={false}
-        autoCapitalize="none"
-        returnKeyType="search"
-        clearButtonMode="while-editing"
-        testID="search-input"
-      />
-      <Pressable onPress={onCancel} hitSlop={8} testID="search-cancel">
-        <Text style={styles.cancel}>Cancel</Text>
-      </Pressable>
+    <View>
+      <View style={styles.bar}>
+        <TextInput
+          ref={inputRef}
+          style={styles.input}
+          defaultValue={activeSearch(state).query}
+          onChangeText={onChangeText}
+          onFocus={onFocus}
+          placeholder={state.scope === 'all' ? 'Search all chats' : 'Search this conversation'}
+          placeholderTextColor={colors.faint}
+          autoFocus
+          autoCorrect={false}
+          autoCapitalize="none"
+          returnKeyType="search"
+          clearButtonMode="while-editing"
+          testID="search-input"
+        />
+        <Pressable onPress={onCancel} hitSlop={8} testID="search-cancel">
+          <Text style={styles.cancel}>Cancel</Text>
+        </Pressable>
+      </View>
+      <ScopeSwitch store={store} state={state} />
+    </View>
+  );
+}
+
+interface ScopeProps {
+  store: HistoryStore;
+  state: HistoryState;
+}
+
+/**
+ * docs §8: a segmented control, disabled when the backend only has one conversation.
+ * It drives the search *and* the calendar — both are "per conversation" or both "global".
+ */
+export function ScopeSwitch({ store, state }: ScopeProps) {
+  const disabled = state.conversations.length < 2;
+  const onPick = useCallback((s: Scope) => store.setScope(s), [store]);
+  return (
+    <View style={[styles.segment, disabled && styles.segmentDisabled]} testID="scope-switch">
+      {(['conversation', 'all'] as Scope[]).map((s) => {
+        const active = state.scope === s;
+        return (
+          <Pressable
+            key={s}
+            disabled={disabled}
+            onPress={() => onPick(s)}
+            style={[styles.segmentItem, active && styles.segmentItemActive]}
+            testID={`scope-${s}`}
+          >
+            <Text style={[styles.segmentText, active && styles.segmentTextActive]}>
+              {s === 'all' ? 'All chats' : 'This chat'}
+            </Text>
+          </Pressable>
+        );
+      })}
     </View>
   );
 }
@@ -55,15 +92,20 @@ export function SearchBar({ store, state, onFocus, onCancel }: BarProps) {
 interface ResultsProps {
   store: HistoryStore;
   state: HistoryState;
-  onPick: (seq: number) => void;
+  /** The whole hit: its `conversation_id` must be read at tap time (docs §8 rule 4). */
+  onPick: (hit: SearchHit) => void;
 }
 
 export function SearchResults({ store, state, onPick }: ResultsProps) {
-  const { search, tz } = state;
+  const { tz } = state;
+  const search = activeSearch(state);
+  const showConversation = state.scope === 'all';
   const onEndReached = useCallback(() => void store.searchLoadMore(), [store]);
   const renderItem = useCallback(
-    ({ item }: { item: SearchHit }) => <HitRow hit={item} tz={tz} onPress={onPick} />,
-    [tz, onPick],
+    ({ item }: { item: SearchHit }) => (
+      <HitRow hit={item} tz={tz} onPress={onPick} showConversation={showConversation} />
+    ),
+    [tz, onPick, showConversation],
   );
   const q = search.query.trim();
   if (!q) {
@@ -112,7 +154,8 @@ export function SearchResults({ store, state, onPick }: ResultsProps) {
   );
 }
 
-const hitKey = (h: SearchHit) => String(h.seq);
+// seq is unique *within* a conversation only — a global hit list needs both (docs §8 rule 1).
+const hitKey = (h: SearchHit) => `${h.conversation_id}#${h.seq}`;
 const Separator = () => <View style={styles.sep} />;
 
 /** Newlines are preserved in snippets; collapse them for the one-line preview. */
@@ -124,17 +167,26 @@ const HitRow = memo(function HitRow({
   hit,
   tz,
   onPress,
+  showConversation,
 }: {
   hit: SearchHit;
   tz: string;
-  onPress: (seq: number) => void;
+  onPress: (hit: SearchHit) => void;
+  showConversation: boolean;
 }) {
   return (
     <Pressable
-      onPress={() => onPress(hit.seq)}
+      onPress={() => onPress(hit)}
       style={({ pressed }) => [styles.hit, pressed && styles.hitPressed]}
-      testID={`hit-${hit.seq}`}
+      testID={`hit-${hit.conversation_id}-${hit.seq}`}
     >
+      {showConversation && (
+        <View style={styles.convRow}>
+          <Text style={styles.convBadge} numberOfLines={1}>
+            {hit.conversation_id}
+          </Text>
+        </View>
+      )}
       <Text style={styles.hitMeta}>
         {hit.role} · {timeLabel(hit.created_at, tz)} · #{hit.seq}
         {hit.archived ? ' · archived' : ''}
@@ -170,6 +222,30 @@ const styles = StyleSheet.create({
     color: colors.text,
   },
   cancel: { color: colors.accent, fontSize: 15 },
+  segment: {
+    flexDirection: 'row',
+    alignSelf: 'flex-start',
+    marginHorizontal: 12,
+    marginBottom: 8,
+    padding: 2,
+    borderRadius: radius - 4,
+    backgroundColor: colors.bg,
+  },
+  segmentDisabled: { opacity: 0.5 },
+  segmentItem: { paddingHorizontal: 12, paddingVertical: 5, borderRadius: radius - 6 },
+  segmentItemActive: { backgroundColor: colors.surface, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.border },
+  segmentText: { fontSize: 13, color: colors.muted },
+  segmentTextActive: { color: colors.text, fontWeight: '600' },
+  convRow: { flexDirection: 'row' },
+  convBadge: {
+    fontSize: 11,
+    color: colors.accent,
+    backgroundColor: colors.accentSoft,
+    borderRadius: 4,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    overflow: 'hidden',
+  },
   list: { flex: 1, backgroundColor: colors.surface },
   hit: { paddingHorizontal: 14, paddingVertical: 10, gap: 3 },
   hitPressed: { backgroundColor: colors.accentSoft },

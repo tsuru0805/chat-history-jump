@@ -1,18 +1,27 @@
 import SwiftUI
 import HistoryCore
 
-/// Search field + hit list, overlaid on the stream. The field is bound straight to
-/// `store.search.query` (updated synchronously in `setQuery`; only the *request* is
-/// debounced — pitfalls #13). Tapping a hit → `jumpTo(seq, .center)`.
+/// Search field + scope control + hit list, overlaid on the stream. The field is bound straight
+/// to `store.search.query` (updated synchronously in `setQuery`; only the *request* is
+/// debounced — pitfalls #13).
+///
+/// Scope (docs §8): "This chat" searches `/conversations/{cid}/search`, "All chats" searches
+/// `/search`; the control is disabled when the backend has a single conversation. Tapping a hit
+/// is `jumpTo(hit.conversation_id, hit.seq, .center)` — the conversation id is read from the hit
+/// at tap time (§8 rule 4) — and the hit list is deliberately left on screen afterwards.
 struct SearchOverlay: View {
     let store: HistoryStore
     let onClose: () -> Void
-    let onPick: (Int) -> Void
+    let onPick: (SearchHit) -> Void
 
     @FocusState private var focused: Bool
 
     private var queryBinding: Binding<String> {
         Binding(get: { store.search.query }, set: { store.setQuery($0) })
+    }
+
+    private var scopeBinding: Binding<SearchScope> {
+        Binding(get: { store.scope }, set: { store.setScope($0) })
     }
 
     var body: some View {
@@ -41,12 +50,25 @@ struct SearchOverlay: View {
                 Button("Cancel", action: onClose)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.top, 8)
+            scopePicker
             Divider()
             hitList
         }
         .background(Color(.systemBackground))
         .onAppear { focused = true }
+    }
+
+    private var scopePicker: some View {
+        Picker("Scope", selection: scopeBinding) {
+            Text("This chat").tag(SearchScope.conversation)
+            Text("All chats").tag(SearchScope.all)
+        }
+        .pickerStyle(.segmented)
+        .disabled(!store.supportsGlobalScope)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .accessibilityIdentifier("scopePicker")
     }
 
     @ViewBuilder
@@ -59,7 +81,9 @@ struct SearchOverlay: View {
                 } else if let err = s.error {
                     Text(err).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 } else if s.query.trimmingCharacters(in: .whitespaces).isEmpty {
-                    Text("Type to search this conversation").foregroundStyle(.secondary)
+                    Text(store.scope == .all ? "Type to search all conversations"
+                                             : "Type to search this conversation")
+                        .foregroundStyle(.secondary)
                 } else {
                     Text("No results").foregroundStyle(.secondary)
                 }
@@ -70,13 +94,15 @@ struct SearchOverlay: View {
             List {
                 ForEach(s.hits) { hit in
                     Button {
-                        onPick(hit.seq)
+                        onPick(hit)
                     } label: {
-                        SearchHitRow(hit: hit, timeLabel: footerLabel(for: hit))
+                        SearchHitRow(hit: hit,
+                                     conversationLabel: store.scope == .all ? hit.conversationId : nil,
+                                     timeLabel: footerLabel(for: hit))
                     }
                     .buttonStyle(.plain)
                     .onAppear {
-                        if hit.seq == s.hits.last?.seq {
+                        if hit.id == s.hits.last?.id {
                             Task { await store.searchLoadMore() }
                         }
                     }
@@ -109,10 +135,21 @@ struct SearchOverlay: View {
 
 struct SearchHitRow: View {
     let hit: SearchHit
+    /// Shown for global hits so the user can see which conversation a hit lives in (docs §8).
+    let conversationLabel: String?
     let timeLabel: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            if let conversationLabel, !conversationLabel.isEmpty {
+                Text(conversationLabel)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tint)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
             // Three runs, as delivered. No offsets, no arithmetic (pitfalls #3).
             (Text(oneLine(hit.snippetBefore))
                 + Text(oneLine(hit.snippetMatch)).bold().foregroundStyle(.tint)

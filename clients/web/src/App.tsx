@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createApi } from './api'
 import { Calendar } from './Calendar'
-import { HistoryStore, type AnchorMode, type Platform } from './historyStore'
+import { HistoryStore, type AnchorMode, type Platform, type Scope } from './historyStore'
 import { dayKey, dayLabel, timeLabel } from './time'
-import type { Day, Message, SearchHit } from './types'
+import type { Day, DayConversation, Message, SearchHit } from './types'
 import { useHistoryStore } from './useHistoryStore'
 
 const EDGE_PX = 200 // "near top / near bottom" threshold for paging
@@ -40,6 +40,11 @@ export default function App() {
   const [calendarOpen, setCalendarOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
+
+  // §8: which search / calendar the UI shows. The two live in separate state (different
+  // cursor types); this only picks the one to render.
+  const scope = state.scope
+  const search = scope === 'all' ? state.searchAll : state.search
 
   // Bootstrap: /health (tz + dayStartHour), /conversations, open the first one.
   useEffect(() => {
@@ -85,21 +90,33 @@ export default function App() {
     if (state.pendingAnchor === null) maybePage()
   }, [state.pendingAnchor, maybePage])
 
-  // Calendar: load /days when it opens, and again when the conversation changes while open.
+  // Calendar: load days when it opens, and again when the conversation or the scope changes
+  // while it is open. In 'all' scope the calendar is conversation-independent.
   useEffect(() => {
-    if (calendarOpen && state.cid !== null) void store.loadDays()
-  }, [calendarOpen, state.cid, store])
+    if (!calendarOpen) return
+    if (scope === 'conversation' && state.cid === null) return
+    void store.loadDays()
+  }, [calendarOpen, scope, state.cid, store])
 
   const onPickDay = useCallback(
     (d: Day) => {
       setCalendarOpen(false)
-      void store.jumpTo(d.first_seq, 'top')
+      void store.jumpHere(d.first_seq, 'top')
+    },
+    [store],
+  )
+  const onPickDayConversation = useCallback(
+    (_day: string, c: DayConversation) => {
+      setCalendarOpen(false)
+      // conversation_id read at tap time (§8 rule 4)
+      void store.jumpTo(c.conversation_id, c.first_seq, 'top')
     },
     [store],
   )
   const onPickHit = useCallback(
     (h: SearchHit) => {
-      void store.jumpTo(h.seq, 'center')
+      // The hit carries its own conversation — in 'all' scope this switches conversation.
+      void store.jumpTo(h.conversation_id, h.seq, 'center')
       if (window.matchMedia('(max-width: 860px)').matches) setSearchOpen(false)
     },
     [store],
@@ -118,7 +135,16 @@ export default function App() {
     setSearchOpen(false)
   }, [store])
 
-  const hasQuery = state.search.query.trim() !== ''
+  const setScope = useCallback(
+    (s: Scope) => {
+      store.setScope(s)
+      if (store.getState().search.query.trim() !== '') setSearchOpen(true)
+    },
+    [store],
+  )
+
+  const multi = state.conversations.length > 1
+  const hasQuery = search.query.trim() !== ''
   const showPanel = searchOpen && hasQuery
 
   return (
@@ -163,6 +189,28 @@ export default function App() {
             </button>
           )}
         </div>
+        {/* §8: scope of search *and* calendar. Disabled when there is only one conversation. */}
+        <div className="segmented" role="group" aria-label="Search scope">
+          <button
+            type="button"
+            className={scope === 'conversation' ? 'seg on' : 'seg'}
+            aria-pressed={scope === 'conversation'}
+            disabled={!multi}
+            onClick={() => setScope('conversation')}
+          >
+            This chat
+          </button>
+          <button
+            type="button"
+            className={scope === 'all' ? 'seg on' : 'seg'}
+            aria-pressed={scope === 'all'}
+            disabled={!multi}
+            onClick={() => setScope('all')}
+            title={multi ? undefined : 'Only one conversation'}
+          >
+            All chats
+          </button>
+        </div>
         <button
           type="button"
           className={`icon-btn${calendarOpen ? ' active' : ''}`}
@@ -176,9 +224,12 @@ export default function App() {
         {calendarOpen && (
           <div className="calendar-pop">
             <Calendar
+              mode={scope}
               days={state.days.list}
-              loading={state.days.loading}
+              globalDays={state.daysAll.list}
+              loading={scope === 'all' ? state.daysAll.loading : state.days.loading}
               onPickDay={onPickDay}
+              onPickDayConversation={onPickDayConversation}
               onClose={() => setCalendarOpen(false)}
             />
           </div>
@@ -222,22 +273,23 @@ export default function App() {
           <aside className="panel" aria-label="Search results">
             <div className="panel-head">
               <span>
-                {state.search.loading && state.search.hits.length === 0
+                {search.loading && search.hits.length === 0
                   ? 'Searching…'
-                  : `${state.search.hits.length}${state.search.hasMore ? '+' : ''} result${
-                      state.search.hits.length === 1 ? '' : 's'
-                    }`}
+                  : `${search.hits.length}${search.hasMore ? '+' : ''} result${
+                      search.hits.length === 1 ? '' : 's'
+                    } · ${scope === 'all' ? 'all chats' : 'this chat'}`}
               </span>
               <button type="button" className="link-btn" onClick={() => setSearchOpen(false)}>
                 Hide
               </button>
             </div>
-            {state.search.error && <div className="panel-error">{state.search.error}</div>}
+            {search.error && <div className="panel-error">{search.error}</div>}
             <ul className="hits">
-              {state.search.hits.map((h) => (
-                <li key={h.seq}>
+              {search.hits.map((h) => (
+                <li key={`${h.conversation_id}:${h.seq}`}>
                   <button type="button" className="hit" onClick={() => onPickHit(h)}>
                     <span className="hit-meta">
+                      {scope === 'all' && <span className="conv-tag">{h.conversation_id}</span>}
                       <span className={`role-tag ${h.role}`}>{h.role}</span>
                       <span className="hit-time">
                         {dayKey(h.created_at, state.tz, state.dayStartHour)} {timeLabel(h.created_at, state.tz)}
@@ -253,17 +305,17 @@ export default function App() {
                 </li>
               ))}
             </ul>
-            {!state.search.loading && state.search.hits.length === 0 && !state.search.error && (
+            {!search.loading && search.hits.length === 0 && !search.error && (
               <div className="panel-empty">No matches.</div>
             )}
-            {state.search.hasMore && (
+            {search.hasMore && (
               <button
                 type="button"
                 className="more-btn"
-                disabled={state.search.loading}
+                disabled={search.loading}
                 onClick={() => void store.loadMoreHits()}
               >
-                {state.search.loading ? 'Loading…' : 'Load more'}
+                {search.loading ? 'Loading…' : 'Load more'}
               </button>
             )}
           </aside>
@@ -288,6 +340,7 @@ interface RowsProps {
 function Rows({ messages, tz, dayStartHour, flash }: RowsProps) {
   const out: React.ReactNode[] = []
   let prevDay: string | null = null
+  let prevArchived: boolean | null = null
   for (const m of messages) {
     const dk = dayKey(m.created_at, tz, dayStartHour)
     if (dk !== prevDay) {
@@ -298,6 +351,15 @@ function Rows({ messages, tz, dayStartHour, flash }: RowsProps) {
       )
       prevDay = dk
     }
+    // Purely informational (pitfall #7): the stream never pages differently because of it.
+    if (prevArchived === true && !m.archived) {
+      out.push(
+        <div key={`arch-${m.seq}`} className="archive-divider" data-archive-boundary>
+          <span>end of archive</span>
+        </div>,
+      )
+    }
+    prevArchived = m.archived
     const flashing = flash !== null && flash.seq === m.seq
     out.push(
       <div key={m.seq} className={`row ${m.role}`} data-seq={m.seq}>

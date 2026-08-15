@@ -48,8 +48,8 @@ describe('§3 generations', () => {
     void store.open('demo');
     api.contextD[0].resolve(ctx(msgs(600, 640), 640));
     await flush();
-    void store.jumpTo(300, 'center'); // gen 2
-    void store.jumpTo(100, 'top'); // gen 3
+    void store.jumpTo('demo', 300, 'center'); // gen 2
+    void store.jumpTo('demo', 100, 'top'); // gen 3
     api.contextD[1].resolve(ctx(msgs(280, 320), 300, true, true)); // stale
     await flush();
     expect(store.getState().messages.map((m) => m.seq)).toEqual(msgs(600, 640).map((m) => m.seq));
@@ -68,7 +68,7 @@ describe('§3 generations', () => {
     await flush();
     void store.loadOlder();
     expect(store.getState().loadingOlder).toBe(true);
-    void store.jumpTo(100, 'center'); // bumps gen
+    void store.jumpTo('demo', 100, 'center'); // bumps gen
     api.contextD[2].resolve(ctx(msgs(80, 120), 100, true, true));
     await flush();
     api.contextD[1].resolve(ctx(msgs(560, 600), 600)); // stale page
@@ -85,7 +85,7 @@ describe('§5 replace on jump, merge on page', () => {
     void store.open('demo');
     api.contextD[0].resolve(ctx(msgs(600, 640), 640));
     await flush();
-    void store.jumpTo(300, 'center');
+    void store.jumpTo('demo', 300, 'center');
     expect(api.contextCalls[1].params).toEqual({ anchor_seq: 300, before: PAGE / 2, after: PAGE / 2 });
     api.contextD[1].resolve(ctx(msgs(280, 320), 300, true, true));
     await flush();
@@ -103,7 +103,7 @@ describe('§5 replace on jump, merge on page', () => {
     void store.open('demo');
     api.contextD[0].resolve(ctx(msgs(600, 640), 640));
     await flush();
-    void store.jumpTo(300, 'top');
+    void store.jumpTo('demo', 300, 'top');
     expect(api.contextCalls[1].params).toEqual({ anchor_seq: 300, before: 0, after: PAGE });
     api.contextD[1].resolve({ ...ctx(msgs(299, 339), 299, true, true), requested_anchor_seq: 300 });
     await flush();
@@ -221,7 +221,7 @@ describe('§4 anchor landing / settle timer', () => {
     await flush();
     store.onLayoutChanged(); // timer armed for gen 1
     jest.advanceTimersByTime(QUIET_MS - 5);
-    void store.jumpTo(300, 'center'); // gen 2, cancels gen-1 timer
+    void store.jumpTo('demo', 300, 'center'); // gen 2, cancels gen-1 timer
     jest.advanceTimersByTime(50); // gen-1 timer would have fired here
     api.contextD[1].resolve(ctx(msgs(280, 320), 300, true, true));
     await flush();
@@ -263,7 +263,7 @@ describe('§4 anchor landing / settle timer', () => {
     void store.open('demo');
     api.contextD[0].resolve(ctx(msgs(600, 640), 640));
     await flush();
-    void store.jumpTo(300, 'center'); // gen bumped; pendingAnchor cleared at entry
+    void store.jumpTo('demo', 300, 'center'); // gen bumped; pendingAnchor cleared at entry
     store.onLayoutChanged();
     expect(calls).toEqual([]);
   });

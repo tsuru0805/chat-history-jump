@@ -3,6 +3,8 @@ import type {
   ContextResponse,
   ConversationsResponse,
   DaysResponse,
+  GlobalDaysResponse,
+  GlobalSearchResponse,
   HealthResponse,
   SearchResponse,
 } from './types';
@@ -49,7 +51,7 @@ function qs(params: Record<string, string | number | null | undefined>): string 
   return parts.length ? `?${parts.join('&')}` : '';
 }
 
-/** Thin fetch client over the five endpoints in docs/api.md. */
+/** Thin fetch client over the seven endpoints in docs/api.md. */
 export function createApi(base: string): Api {
   const root = base.replace(/\/+$/, '');
   const conv = (cid: string) => `${root}/conversations/${encodeURIComponent(cid)}`;
@@ -64,6 +66,13 @@ export function createApi(base: string): Api {
     },
     days(cid) {
       return getJson<DaysResponse>(`${conv(cid)}/days`);
+    },
+    // Across conversations. The cursor is opaque: pass `next_cursor` back verbatim, never a seq.
+    searchAll(q, limit, cursor) {
+      return getJson<GlobalSearchResponse>(`${root}/search${qs({ q, limit, cursor: cursor ?? undefined })}`);
+    },
+    daysAll() {
+      return getJson<GlobalDaysResponse>(`${root}/days`);
     },
     conversations() {
       return getJson<ConversationsResponse>(`${root}/conversations`);

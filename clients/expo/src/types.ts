@@ -18,6 +18,8 @@ export interface ContextResponse {
 }
 
 export interface SearchHit {
+  /** Present on per-conversation hits too; the only safe way to know where a hit lives. */
+  conversation_id: string;
   seq: number;
   id: number;
   role: string;
@@ -34,6 +36,13 @@ export interface SearchResponse {
   next_before_seq: number | null;
 }
 
+/** GET /search — same hits, but the cursor is an opaque string (docs/api.md "Across conversations"). */
+export interface GlobalSearchResponse {
+  hits: SearchHit[];
+  has_more: boolean;
+  next_cursor: string | null;
+}
+
 export interface DayInfo {
   day: string; // YYYY-MM-DD in the server's zone / day start
   count: number;
@@ -42,6 +51,23 @@ export interface DayInfo {
 
 export interface DaysResponse {
   days: DayInfo[];
+}
+
+export interface DayConversation {
+  conversation_id: string;
+  count: number;
+  first_seq: number; // that conversation's first seq on that day
+}
+
+/** GET /days — a day plus which conversations were active in it. */
+export interface GlobalDayInfo {
+  day: string;
+  count: number;
+  conversations: DayConversation[];
+}
+
+export interface GlobalDaysResponse {
+  days: GlobalDayInfo[];
 }
 
 export interface ConversationInfo {
@@ -69,6 +95,10 @@ export interface Api {
   ): Promise<ContextResponse>;
   search(cid: string, q: string, limit: number, beforeSeq?: number | null): Promise<SearchResponse>;
   days(cid: string): Promise<DaysResponse>;
+  /** Cross-conversation search; `cursor` is opaque and must be passed back verbatim. */
+  searchAll(q: string, limit: number, cursor?: string | null): Promise<GlobalSearchResponse>;
+  /** Cross-conversation calendar. */
+  daysAll(): Promise<GlobalDaysResponse>;
   conversations(): Promise<ConversationsResponse>;
   health(): Promise<HealthResponse>;
 }

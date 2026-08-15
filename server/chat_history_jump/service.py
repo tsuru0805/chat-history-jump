@@ -197,7 +197,9 @@ def parse_global_cursor(cursor: Optional[str]) -> Optional[tuple[float, int]]:
         raise ValidationError("cursor malformed")
     if c != c or c in (float("inf"), float("-inf")):
         raise ValidationError("cursor malformed")
-    validate_seq(i, "cursor")
+    # row ids start at 1; 0 / negative would silently skip every row sharing the timestamp
+    if not 1 <= i <= SQLITE_INT_MAX:
+        raise ValidationError("cursor malformed")
     return (c, i)
 
 
@@ -228,13 +230,15 @@ class HistoryService:
         day_start_hour— when a "day" starts, 0-23. Chat at 01:30 with day_start_hour=4 counts
                         as the previous evening (pitfall #5). 0 = plain calendar days.
         prefilter     — "like" (default): SQL LIKE over the raw JSON narrows candidates before
-                        the precise visible-text match. Complete ONLY when the visible text of
-                        a row is made of contiguous pieces of the stored JSON (true for the
-                        default extractor and for hooks that only *remove* text) AND the query
-                        does not span two content blocks (see docs/api.md "Completeness").
+                        the precise visible-text match. Complete ONLY if every string that can
+                        match in the visible text also appears contiguously in content_json.
+                        Removing text breaks that too: a hook turning "foo[hidden]bar" into
+                        "foobar" creates the match "foobar", which is nowhere in the raw JSON.
+                        The default extractor joins blocks with "\n", so a query spanning two
+                        blocks is likewise a miss (see docs/api.md "Completeness").
                         "none": scan every completed row newest-first and match in Python —
-                        always complete, O(rows) per page; use it when your hook rewrites text
-                        (normalises whitespace, decodes markup, joins blocks with spaces...).
+                        always complete, O(rows) per page. Use it whenever your hook removes
+                        or rewrites anything, and whenever completeness matters more than speed.
         """
         self.store = store
         self.visible_text = visible_text or default_visible_text

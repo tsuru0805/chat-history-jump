@@ -10,12 +10,15 @@
 //   §5 replace/merge  → jumpTo assigns; loadOlder/loadNewer concat+dedupe at the ends
 //   §6 keep viewport  → Platform.keepViewport wraps the prepend commit
 //   §7 day headers    → not here; see time.ts (dayKey) + the stream component
+//   §8 many convs     → scope + searchAll/daysAll (separate state, separate cursor type)
+//                       + jumpTo(conversationId, …) bumping gen on a conversation switch
 
 import type {
   Api,
   Conversation,
   ContextResponse,
   Day,
+  GlobalDay,
   Message,
   SearchHit,
 } from './types'
@@ -27,17 +30,33 @@ export const SEARCH_LIMIT = 20
 
 export type AnchorMode = 'center' | 'top' | 'bottom'
 
+/** Which search / calendar the UI is showing (§8). */
+export type Scope = 'conversation' | 'all'
+
 export interface PendingAnchor {
   seq: number
   gen: number
   mode: AnchorMode
 }
 
+/** Per-conversation search: the cursor is an int `seq` (`before_seq`). */
 export interface SearchState {
   query: string
   hits: SearchHit[]
   hasMore: boolean
   cursor: number | null
+  gen: number
+  loading: boolean
+  error: string | null
+}
+
+/** Cross-conversation search: the cursor is an opaque string (`next_cursor`).
+ *  Kept in its own state so a scope switch can never send one to the other endpoint (§8 rule 2). */
+export interface GlobalSearchState {
+  query: string
+  hits: SearchHit[]
+  hasMore: boolean
+  cursor: string | null
   gen: number
   loading: boolean
   error: string | null
@@ -49,8 +68,15 @@ export interface DaysState {
   loading: boolean
 }
 
+export interface GlobalDaysState {
+  list: GlobalDay[]
+  gen: number
+  loading: boolean
+}
+
 export interface HistoryState {
   cid: string | null
+  scope: Scope
   gen: number
   messages: Message[] // sorted by seq ascending, unique by seq
   hasMoreBefore: boolean
@@ -62,8 +88,10 @@ export interface HistoryState {
   pendingAnchor: PendingAnchor | null
   /** optional highlight after a jump; nonce lets the UI restart the animation */
   flash: { seq: number; nonce: number } | null
-  search: SearchState
-  days: DaysState
+  search: SearchState // scope 'conversation'
+  searchAll: GlobalSearchState // scope 'all'
+  days: DaysState // scope 'conversation' — belongs to `cid`
+  daysAll: GlobalDaysState // scope 'all' — conversation-independent
   tz: string
   dayStartHour: number
   conversations: Conversation[]
@@ -90,8 +118,18 @@ export interface StoreOptions {
 
 type Listener = () => void
 
-const emptySearch = (gen: number): SearchState => ({
-  query: '',
+const emptySearch = (gen: number, query = ''): SearchState => ({
+  query,
+  hits: [],
+  hasMore: false,
+  cursor: null,
+  gen,
+  loading: false,
+  error: null,
+})
+
+const emptyGlobalSearch = (gen: number, query = ''): GlobalSearchState => ({
+  query,
   hits: [],
   hasMore: false,
   cursor: null,
@@ -111,7 +149,9 @@ export class HistoryStore {
   // Generation counters live on the instance so async closures read the *current* value.
   private gen = 0
   private searchGen = 0
+  private searchAllGen = 0
   private daysGen = 0
+  private daysAllGen = 0
   private flashNonce = 0
 
   private settleTimer: ReturnType<typeof setTimeout> | null = null
@@ -135,6 +175,7 @@ export class HistoryStore {
     this.searchLimit = opts.searchLimit ?? SEARCH_LIMIT
     this.state = {
       cid: null,
+      scope: 'conversation',
       gen: 0,
       messages: [],
       hasMoreBefore: false,
@@ -145,7 +186,9 @@ export class HistoryStore {
       pendingAnchor: null,
       flash: null,
       search: emptySearch(0),
+      searchAll: emptyGlobalSearch(0),
       days: { list: [], gen: 0, loading: false },
+      daysAll: { list: [], gen: 0, loading: false },
       tz: 'UTC',
       dayStartHour: 0,
       conversations: [],
@@ -173,14 +216,21 @@ export class HistoryStore {
     this.set({ search: { ...this.state.search, ...patch } })
   }
 
+  private setSearchAll(patch: Partial<GlobalSearchState>): void {
+    this.set({ searchAll: { ...this.state.searchAll, ...patch } })
+  }
+
   private setDays(patch: Partial<DaysState>): void {
     this.set({ days: { ...this.state.days, ...patch } })
   }
 
+  private setDaysAll(patch: Partial<GlobalDaysState>): void {
+    this.set({ daysAll: { ...this.state.daysAll, ...patch } })
+  }
+
   dispose(): void {
     this.cancelSettle()
-    if (this.debounceTimer !== null) clearTimeout(this.debounceTimer)
-    this.debounceTimer = null
+    this.cancelDebounce()
     this.listeners.clear()
   }
 
@@ -212,8 +262,11 @@ export class HistoryStore {
     this.gen += 1
     const g = this.gen
     this.cancelSettle()
-    // A conversation switch bumps days.gen (§3) and, for the same reason, search.gen —
-    // a hit list or day list from the old conversation must never land in the new one.
+    this.cancelDebounce()
+    // A conversation switch bumps days.gen (§3/§8 rule 3) and, for the same reason,
+    // search.gen — a per-conversation hit list or day list from the old conversation must
+    // never land in the new one. The *global* search / calendar are conversation-independent,
+    // so their generations and their results stay (§8 rule 4).
     this.daysGen += 1
     this.searchGen += 1
     const query = this.state.search.query
@@ -230,10 +283,12 @@ export class HistoryStore {
       flash: null,
       error: null,
       days: { list: [], gen: this.daysGen, loading: false },
-      search: { ...emptySearch(this.searchGen), query },
+      search: emptySearch(this.searchGen, query),
     })
     // Re-run the current query against the new conversation (no debounce: nothing typed).
-    if (query.trim() !== '') void this.runSearch(query, this.searchGen)
+    if (this.state.scope === 'conversation' && query.trim() !== '') {
+      void this.runSearch(query, this.searchGen)
+    }
 
     let resp: ContextResponse
     try {
@@ -253,21 +308,44 @@ export class HistoryStore {
     })
   }
 
-  // ---- §2 jumpTo(seq, mode) -------------------------------------------------------
+  // ---- §2 / §8 jumpTo(conversationId, seq, mode) ----------------------------------
 
-  async jumpTo(seq: number, mode: 'center' | 'top'): Promise<void> {
-    const cid = this.state.cid
-    if (cid === null) return
-    this.gen += 1
+  /**
+   * From a search hit ('center') or a calendar day ('top'). `conversationId` is read at
+   * tap time by the caller (§8 rule 4) — a hit list outlives the stream it was made in, so
+   * the hit itself is the authority on which conversation to open.
+   */
+  async jumpTo(conversationId: string, seq: number, mode: 'center' | 'top'): Promise<void> {
+    const switching = conversationId !== this.state.cid
+    this.gen += 1 // one bump covers switch + jump (§8)
     const g = this.gen
     this.cancelSettle() // rule 4: a stale timer from jump A must not clear jump B's anchor
     const before = mode === 'top' ? 0 : Math.floor(this.page / 2)
     const after = mode === 'top' ? this.page : Math.floor(this.page / 2)
-    this.set({ gen: g, loadingStream: true, pendingAnchor: null, error: null })
+
+    const patch: Partial<HistoryState> = {
+      gen: g,
+      loadingStream: true,
+      pendingAnchor: null,
+      error: null,
+    }
+    if (switching) {
+      // The per-conversation calendar and hit list belonged to the old cid (§8 rule 3).
+      this.daysGen += 1
+      this.searchGen += 1
+      patch.cid = conversationId
+      patch.messages = []
+      patch.hasMoreBefore = false
+      patch.hasMoreAfter = false
+      patch.flash = null
+      patch.days = { list: [], gen: this.daysGen, loading: false }
+      patch.search = emptySearch(this.searchGen, this.state.search.query)
+    }
+    this.set(patch)
 
     let resp: ContextResponse
     try {
-      resp = await this.api.context(cid, { anchor_seq: seq, before, after })
+      resp = await this.api.context(conversationId, { anchor_seq: seq, before, after })
     } catch (e) {
       if (g !== this.gen) return
       this.set({ loadingStream: false, error: `context: ${errMsg(e)}` })
@@ -283,6 +361,13 @@ export class HistoryStore {
       pendingAnchor: { seq: resp.anchor_seq, gen: g, mode }, // server may have snapped
       flash: { seq: resp.anchor_seq, nonce: this.flashNonce },
     })
+  }
+
+  /** Jump inside the conversation that is already open (search hit / day in 'conversation' scope). */
+  jumpHere(seq: number, mode: 'center' | 'top'): Promise<void> {
+    const cid = this.state.cid
+    if (cid === null) return Promise.resolve()
+    return this.jumpTo(cid, seq, mode)
   }
 
   // ---- §2 loadOlder / loadNewer ---------------------------------------------------
@@ -382,21 +467,63 @@ export class HistoryStore {
     return this.settleTimer === null ? -1 : this.settleGen
   }
 
-  // ---- §2 search ------------------------------------------------------------------
+  // ---- §2 / §8 search --------------------------------------------------------------
 
-  setQuery(q: string): void {
-    this.searchGen += 1
-    const sg = this.searchGen
+  private cancelDebounce(): void {
     if (this.debounceTimer !== null) clearTimeout(this.debounceTimer)
     this.debounceTimer = null
+  }
+
+  /** Which search state the UI is showing right now. */
+  activeSearch(): SearchState | GlobalSearchState {
+    return this.state.scope === 'all' ? this.state.searchAll : this.state.search
+  }
+
+  /**
+   * §8 rule 2: switching scope resets hits + cursor + generation on **both** searches, so a
+   * response issued under the other scope can never land and the two cursor types can never
+   * be crossed. The typed query survives (the input is uncontrolled) and is re-run at once.
+   */
+  setScope(scope: Scope): void {
+    if (this.state.scope === scope) return
+    this.cancelDebounce()
+    this.searchGen += 1
+    this.searchAllGen += 1
+    const query = this.state.search.query || this.state.searchAll.query
+    this.set({
+      scope,
+      search: emptySearch(this.searchGen, query),
+      searchAll: emptyGlobalSearch(this.searchAllGen, query),
+    })
+    if (query.trim() === '') return
+    // The user clicked a control; nothing is being typed, so no debounce.
+    if (scope === 'all') void this.runSearchAll(query, this.searchAllGen)
+    else void this.runSearch(query, this.searchGen)
+  }
+
+  setQuery(q: string): void {
+    // Bump both generations: whichever scope had a request in flight, its answer is stale now.
+    this.searchGen += 1
+    this.searchAllGen += 1
+    const sg = this.searchGen
+    const sag = this.searchAllGen
+    const scope = this.state.scope
+    this.cancelDebounce()
     if (q.trim() === '') {
-      this.setSearch({ query: q, hits: [], hasMore: false, cursor: null, gen: sg, loading: false, error: null })
+      this.set({
+        search: emptySearch(sg, q),
+        searchAll: emptyGlobalSearch(sag, q),
+      })
       return
     }
-    this.setSearch({ query: q, gen: sg })
+    this.set({
+      search: { ...this.state.search, query: q, gen: sg },
+      searchAll: { ...this.state.searchAll, query: q, gen: sag },
+    })
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null
-      void this.runSearch(q, sg)
+      if (scope === 'all') void this.runSearchAll(q, sag)
+      else void this.runSearch(q, sg)
     }, this.debounceMs)
   }
 
@@ -406,7 +533,7 @@ export class HistoryStore {
     this.setSearch({ loading: true, error: null })
     try {
       const resp = await this.api.search(cid, { q, limit: this.searchLimit })
-      if (sg !== this.searchGen) return // query changed while in flight
+      if (sg !== this.searchGen) return // query / scope / conversation changed while in flight
       this.setSearch({
         hits: resp.hits,
         hasMore: resp.has_more,
@@ -419,7 +546,25 @@ export class HistoryStore {
     }
   }
 
+  private async runSearchAll(q: string, sag: number): Promise<void> {
+    this.setSearchAll({ loading: true, error: null })
+    try {
+      const resp = await this.api.searchAll({ q, limit: this.searchLimit })
+      if (sag !== this.searchAllGen) return
+      this.setSearchAll({
+        hits: resp.hits,
+        hasMore: resp.has_more,
+        cursor: resp.next_cursor, // opaque token, stored verbatim
+        loading: false,
+      })
+    } catch (e) {
+      if (sag !== this.searchAllGen) return
+      this.setSearchAll({ loading: false, error: `search: ${errMsg(e)}` })
+    }
+  }
+
   async loadMoreHits(): Promise<void> {
+    if (this.state.scope === 'all') return this.loadMoreGlobalHits()
     const s = this.state.search
     const cid = this.state.cid
     if (s.loading || !s.hasMore || s.cursor === null || cid === null) return
@@ -429,7 +574,7 @@ export class HistoryStore {
       const resp = await this.api.search(cid, {
         q: s.query,
         limit: this.searchLimit,
-        before_seq: s.cursor,
+        before_seq: s.cursor, // int cursor — per-conversation endpoint only
       })
       if (sg === this.searchGen) {
         this.setSearch({
@@ -446,9 +591,37 @@ export class HistoryStore {
     if (sg === this.searchGen) this.setSearch({ loading: false })
   }
 
-  // ---- §2 days ----------------------------------------------------------------------
+  private async loadMoreGlobalHits(): Promise<void> {
+    const s = this.state.searchAll
+    if (s.loading || !s.hasMore || s.cursor === null) return
+    const sag = this.searchAllGen
+    this.setSearchAll({ loading: true })
+    try {
+      const resp = await this.api.searchAll({
+        q: s.query,
+        limit: this.searchLimit,
+        cursor: s.cursor, // opaque string cursor — global endpoint only
+      })
+      if (sag === this.searchAllGen) {
+        this.setSearchAll({
+          hits: this.state.searchAll.hits.concat(resp.hits),
+          hasMore: resp.has_more,
+          cursor: resp.next_cursor,
+          loading: false,
+        })
+        return
+      }
+    } catch (e) {
+      if (sag === this.searchAllGen) this.setSearchAll({ error: `search: ${errMsg(e)}` })
+    }
+    if (sag === this.searchAllGen) this.setSearchAll({ loading: false })
+  }
 
+  // ---- §2 / §8 days ----------------------------------------------------------------
+
+  /** Loads the calendar for the current scope. */
   async loadDays(): Promise<void> {
+    if (this.state.scope === 'all') return this.loadDaysAll()
     const cid = this.state.cid
     if (cid === null) return
     this.daysGen += 1
@@ -460,6 +633,21 @@ export class HistoryStore {
     } catch (e) {
       if (dg === this.daysGen) {
         this.setDays({ loading: false })
+        this.set({ error: `days: ${errMsg(e)}` })
+      }
+    }
+  }
+
+  private async loadDaysAll(): Promise<void> {
+    this.daysAllGen += 1
+    const dg = this.daysAllGen
+    this.setDaysAll({ gen: dg, loading: true })
+    try {
+      const list = await this.api.daysAll()
+      if (dg === this.daysAllGen) this.setDaysAll({ list, loading: false })
+    } catch (e) {
+      if (dg === this.daysAllGen) {
+        this.setDaysAll({ loading: false })
         this.set({ error: `days: ${errMsg(e)}` })
       }
     }

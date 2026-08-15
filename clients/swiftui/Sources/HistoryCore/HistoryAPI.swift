@@ -11,6 +11,10 @@ public protocol HistoryAPI {
     func search(cid: String, query: String, limit: Int, beforeSeq: Int?) async throws -> SearchResponse
     /// `GET /conversations/{cid}/days`
     func days(cid: String) async throws -> [DayEntry]
+    /// `GET /search` — across all conversations, opaque string cursor (§8).
+    func searchAll(query: String, limit: Int, cursor: String?) async throws -> GlobalSearchResponse
+    /// `GET /days` — across all conversations (§8).
+    func daysAll() async throws -> [GlobalDayEntry]
 }
 
 public enum APIError: Error, LocalizedError, Equatable {
@@ -65,6 +69,18 @@ public final class URLSessionHistoryAPI: HistoryAPI, @unchecked Sendable {
 
     public func days(cid: String) async throws -> [DayEntry] {
         let r: DaysResponse = try await get("conversations/\(cid)/days", query: [])
+        return r.days
+    }
+
+    public func searchAll(query: String, limit: Int, cursor: String?) async throws -> GlobalSearchResponse {
+        var q: [(String, String)] = [("q", query), ("limit", String(limit))]
+        // Opaque: passed back verbatim, never parsed (docs/api.md).
+        if let cursor { q.append(("cursor", cursor)) }
+        return try await get("search", query: q)
+    }
+
+    public func daysAll() async throws -> [GlobalDayEntry] {
+        let r: GlobalDaysResponse = try await get("days", query: [])
         return r.days
     }
 

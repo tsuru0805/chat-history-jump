@@ -2,6 +2,8 @@ import type {
   Api,
   ContextResponse,
   DaysResponse,
+  GlobalDaysResponse,
+  GlobalSearchResponse,
   Message,
   SearchHit,
   SearchResponse,
@@ -51,8 +53,9 @@ export function ctx(messages: Message[], anchor: number, before = true, after = 
   };
 }
 
-export function hit(seq: number): SearchHit {
+export function hit(seq: number, conversationId = 'demo'): SearchHit {
   return {
+    conversation_id: conversationId,
     seq,
     id: seq + 1000,
     role: 'user',
@@ -68,10 +71,14 @@ export interface FakeApi extends Api {
   contextCalls: { cid: string; params: { anchor_seq?: number; before: number; after: number } }[];
   searchCalls: { cid: string; q: string; limit: number; beforeSeq?: number | null }[];
   daysCalls: string[];
+  searchAllCalls: { q: string; limit: number; cursor?: string | null }[];
+  daysAllCalls: number;
   /** Deferreds in call order; resolve/reject them from the test. */
   contextD: Deferred<ContextResponse>[];
   searchD: Deferred<SearchResponse>[];
   daysD: Deferred<DaysResponse>[];
+  searchAllD: Deferred<GlobalSearchResponse>[];
+  daysAllD: Deferred<GlobalDaysResponse>[];
 }
 
 export function fakeApi(): FakeApi {
@@ -79,9 +86,13 @@ export function fakeApi(): FakeApi {
     contextCalls: [],
     searchCalls: [],
     daysCalls: [],
+    searchAllCalls: [],
+    daysAllCalls: 0,
     contextD: [],
     searchD: [],
     daysD: [],
+    searchAllD: [],
+    daysAllD: [],
     context(cid, params) {
       api.contextCalls.push({ cid, params });
       const d = deferred<ContextResponse>();
@@ -100,9 +111,24 @@ export function fakeApi(): FakeApi {
       api.daysD.push(d);
       return d.promise;
     },
+    searchAll(q, limit, cursor) {
+      api.searchAllCalls.push({ q, limit, cursor });
+      const d = deferred<GlobalSearchResponse>();
+      api.searchAllD.push(d);
+      return d.promise;
+    },
+    daysAll() {
+      api.daysAllCalls += 1;
+      const d = deferred<GlobalDaysResponse>();
+      api.daysAllD.push(d);
+      return d.promise;
+    },
     conversations: () =>
       Promise.resolve({
-        conversations: [{ conversation_id: 'demo', count: 1, first_at: 0, last_at: 1 }],
+        conversations: [
+          { conversation_id: 'demo', count: 1, first_at: 0, last_at: 1 },
+          { conversation_id: 'trip-planning', count: 4, first_at: 0, last_at: 2 },
+        ],
       }),
     health: () => Promise.resolve({ ok: true, tz: 'Asia/Tokyo', day_start_hour: 4 }),
   };

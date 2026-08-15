@@ -60,12 +60,14 @@ pendingAnchor = null                              -- paging yields the anchor (�
 g = gen
 oldest = messages[0].seq
 resp = GET context?anchor_seq=oldest&before=PAGE&after=0
-if g == gen:
-    incoming = resp.messages minus any seq already present   -- the anchor row comes back; drop it
-    messages = incoming ++ messages                          -- both sorted, so concat is enough
-    hasMoreBefore = resp.has_more_before
-    keepViewport()                                           -- platform-specific, §6
-loadingOlder = false                              -- even if g != gen
+if g != gen: return            -- stale (conversation switched / user jumped): return WITHOUT
+                               -- touching loadingOlder. The new generation owns its own flags,
+                               -- which open()/jumpTo() reset. See §8 rule 5.
+incoming = resp.messages minus any seq already present   -- the anchor row comes back; drop it
+messages = incoming ++ messages                          -- both sorted, so concat is enough
+hasMoreBefore = resp.has_more_before
+keepViewport()                                           -- platform-specific, §6
+loadingOlder = false
 ```
 
 ### loadNewer()            -- symmetric, `after=PAGE`, `hasMoreAfter`, append.
@@ -73,29 +75,34 @@ loadingOlder = false                              -- even if g != gen
 ### search.setQuery(q)
 ```
 search.gen += 1; sg = search.gen
+search.query = q
+search.hits = []; search.cursor = null; search.hasMore = false   -- reset on EVERY query change,
+                               -- or loadMore() pages the new query with the old query's cursor
 cancel debounce timer
-if q.trim() == "": search.hits = []; search.hasMore = false; return
+if q.trim() == "": search.loading = false; return
 after DEBOUNCE_MS:
     search.loading = true
     resp = GET search?q=q&limit=20
-    if sg != search.gen: return                   -- query changed while in flight
+    if sg != search.gen: return                   -- stale: return without clearing search.loading
     search.hits = resp.hits; search.hasMore = resp.has_more; search.cursor = resp.next_before_seq
     search.loading = false
 ```
 
 ### search.loadMore()
 ```
-if search.loading or not search.hasMore: return
+if search.loading or not search.hasMore or search.cursor == null: return
 sg = search.gen; search.loading = true
-resp = GET search?q=..&limit=20&before_seq=search.cursor
-if sg == search.gen: append hits; update hasMore/cursor
+resp = GET search?q=search.query&limit=20&before_seq=search.cursor
+if sg != search.gen: return                       -- stale: leave search.loading to its owner
+append resp.hits (server order, no re-sorting); search.hasMore = resp.has_more
+search.cursor = resp.next_before_seq
 search.loading = false
 ```
 
 ### days.load()            -- when the calendar opens
 ```
-days.gen += 1; dg = days.gen
-resp = GET days
+days.gen += 1; dg = days.gen                      -- also bumped on every conversation switch (§8)
+resp = GET /conversations/{cid}/days
 if dg == days.gen: days.list = resp.days
 ```
 Tapping a day → `jumpTo(day.first_seq, 'top')`.
@@ -180,8 +187,15 @@ Derive the day the same way the server does — with `tz` and `dayStartHour` fro
 `GET /health` — so the divider the user sees and the calendar day they tapped agree:
 
 ```
-dayKey(created_at) = date( (created_at - dayStartHour*3600) in tz )
+local  = created_at converted to tz          -- convert FIRST
+dayKey = date( local - dayStartHour hours of WALL CLOCK )
 ```
+
+Order matters, and it is the same trap the server has (pitfall #5): subtracting
+`dayStartHour * 3600` from the epoch *before* converting is wrong on DST days, because
+those days are 23 or 25 hours long. Use the platform's calendar arithmetic
+(`date.setHours(h - dayStartHour)` in JS, `Calendar.date(byAdding: .hour, value: -dayStartHour)`
+in Swift), not epoch subtraction.
 
 Only the *label* is derived client-side; which days exist and where they start
 (`first_seq`) always comes from `GET days`.
@@ -197,54 +211,95 @@ both with the same code:
   thread, so search and the calendar go global while the stream stays per conversation —
   `seq` only means something inside one conversation.
 
-### State
+### State: four independent boxes, not one with a union type
 
 ```
-cid                 currently open conversation (null before the first jump, if you open on search)
-scope               'conversation' | 'all'     -- which search/calendar the UI is showing
-search.cursor       string|null when scope='all'  (opaque; from next_cursor)
-                    int|null    when scope='conversation' (before_seq)
+stream   { cid, gen, messages, hasMoreBefore, hasMoreAfter, loadingOlder, loadingNewer, pendingAnchor }
+search   { scope: 'conversation' | 'all' }          -- which one the UI is showing
+  .conv  { gen, query, hits, hasMore, beforeSeq:int|null,  loading }
+  .all   { gen, query, hits, hasMore, cursor:string|null,  loading }
+days
+  .conv  { gen, cid, list }        -- from GET /conversations/{cid}/days
+  .all   { gen, list }             -- from GET /days
 ```
 
-`gen` still guards the stream. **Switching `cid` bumps `gen`** exactly like a jump does —
-that is what stops a page of conversation A from landing in conversation B's stream, and
+The two searches and the two calendars are **separate state**, because their cursors are
+different types (`before_seq` is an int, the global `cursor` is an opaque string) and their
+lifetimes differ. One shared "cursor" field is how a scope switch ends up sending a number
+where a token belongs. Switching scope changes only which box is displayed; each box keeps
+its own generation, so an in-flight response from the other scope is dropped on arrival.
+
+`stream.gen` still guards the stream. **Switching `cid` bumps `stream.gen`** exactly like a
+jump does — that is what stops a page of conversation A from landing in conversation B, and
 what makes a pending anchor from A harmless.
 
-### Operations that change
+### Operations
 
 ```
-searchAll(q)        GET /search?q=&limit=&cursor=      -- hits carry conversation_id
-daysAll()           GET /days                          -- day -> [{conversation_id, count, first_seq}]
+searchAll.setQuery(q)                       -- global; mirror of §2 search.setQuery
+    search.all.gen += 1; sg = search.all.gen
+    search.all.query = q
+    search.all.hits = []; search.all.cursor = null; search.all.hasMore = false   -- reset on every query change
+    cancel debounce timer; if q.trim() == "": search.all.loading = false; return
+    after DEBOUNCE_MS:
+        search.all.loading = true
+        resp = GET /search?q=q&limit=20
+        if sg != search.all.gen: return                  -- do NOT touch loading: not ours any more
+        search.all.hits = resp.hits
+        search.all.hasMore = resp.has_more
+        search.all.cursor = resp.next_cursor             -- opaque; pass back verbatim
+        search.all.loading = false
+
+searchAll.loadMore()
+    if search.all.loading or not search.all.hasMore or search.all.cursor == null: return
+    sg = search.all.gen; search.all.loading = true
+    resp = GET /search?q=search.all.query&limit=20&cursor=search.all.cursor
+    if sg != search.all.gen: return                      -- again: leave loading alone
+    search.all.hits ++= resp.hits                        -- append in server order, never re-sort
+    search.all.hasMore = resp.has_more; search.all.cursor = resp.next_cursor
+    search.all.loading = false
+
+daysAll.load()                                           -- GET /days
+    days.all.gen += 1; dg = days.all.gen
+    resp = GET /days                                     -- [{day, count, conversations:[{conversation_id, count, first_seq}]}]
+    if dg == days.all.gen: days.all.list = resp.days
 
 jumpTo(conversationId, seq, mode):
-    if conversationId != cid:
-        cid = conversationId          -- switch first
-        days.gen += 1; days.list = [] -- the per-conversation calendar belonged to the old cid
-    gen += 1; g = gen                 -- one bump covers switch + jump
-    ... exactly as §2 jumpTo from here (GET context?anchor_seq=..) ...
+    if conversationId != stream.cid:
+        stream.cid = conversationId
+        days.conv.gen += 1; days.conv.list = []; days.conv.cid = conversationId
+                                        -- ONLY the per-conversation calendar belonged to the old cid;
+                                        -- days.all and both hit lists stay as they are
+    stream.gen += 1
+    ... continue exactly as §2 jumpTo (GET /conversations/{cid}/context?anchor_seq=..) ...
 ```
 
 Tapping a global hit is `jumpTo(hit.conversation_id, hit.seq, 'center')`; tapping a
 conversation inside a global calendar day is `jumpTo(c.conversation_id, c.first_seq, 'top')`.
-The search results and the calendar are **not** cleared by the jump — the user usually
-wants to try the next hit, which may live in yet another conversation.
+Neither clears the hit list or the global calendar — the user usually wants to try the next
+hit, which may live in yet another conversation.
 
 ### Rules
 
-1. **Never compare `seq` across conversations.** Sort global results by `created_at`
-   (the server already does) and page them with the opaque `cursor`, never with a seq.
-2. **The cursor type follows the scope.** Keep the two searches in separate state, or a
-   scope switch will send `before_seq=<number>` to `/search` (which wants a string cursor)
-   and page nonsense. Switching scope resets hits + cursor + generation.
-3. **The per-conversation calendar belongs to a `cid`.** Bump `days.gen` and drop the list
-   on every conversation switch, or a slow `/conversations/A/days` response paints day dots
-   for A over conversation B.
-4. **A hit list can outlive its stream.** Because hits stay on screen after a jump, they
-   must never be merged into the stream, and a hit's `conversation_id` must be read at tap
-   time (not captured once when the list rendered under a different `cid`).
+1. **Never compare or mix `seq` across conversations,** and never re-sort a global page.
+   The server orders by `(created_at, id)`; a client that re-sorts by `created_at` alone
+   loses the tie-break and shuffles same-second rows on every render. Append pages in the
+   order they arrive.
+2. **The cursor type follows the scope** — see the state layout above. Switching scope
+   displays the other box; it never copies a cursor across.
+3. **Only the per-conversation calendar is tied to a `cid`.** Bump `days.conv.gen` and drop
+   its list on every conversation switch, or a slow `/conversations/A/days` response paints
+   A's dots on B's calendar. `days.all` is conversation-independent and survives.
+4. **A hit list outlives the stream it launched.** Hits must never be merged into the
+   stream's message list, and a jump must use `hit.conversation_id` — the hit's own field —
+   never "the conversation that is currently open".
+5. **Only the owning request clears `loading`.** Every early return on a stale generation
+   returns *without* touching the flag, or a dead request unlocks a live one and you get two
+   concurrent pages with the same cursor. The same rule applies to `loadingOlder` /
+   `loadingNewer` in §2.
 
-The reference clients show scope as a segmented control ("This chat" / "All chats") that is
-disabled when the backend only has one conversation.
+The reference clients show scope as a segmented control ("This chat" / "All chats"), hidden
+when the backend has only one conversation.
 
 ## 9. What the reference clients verify
 

@@ -17,9 +17,12 @@ struct ContentView: View {
                 if showSearch {
                     SearchOverlay(store: store,
                                   onClose: { showSearch = false },
-                                  onPick: { seq in
+                                  onPick: { hit in
+                                      // The overlay closes but the hit list is kept in the
+                                      // store: reopening search shows it again, in whatever
+                                      // conversation the jump landed in (docs §8 rule 4).
                                       showSearch = false
-                                      Task { await store.jumpTo(seq: seq, mode: .center) }
+                                      Task { await store.jumpToHit(hit) }
                                   })
                     .transition(.opacity)
                 }
@@ -44,9 +47,9 @@ struct ContentView: View {
                 }
             }
             .sheet(isPresented: $showCalendar) {
-                CalendarSheet(store: store) { firstSeq in
+                CalendarSheet(store: store) { conversationId, firstSeq in
                     showCalendar = false
-                    Task { await store.jumpTo(seq: firstSeq, mode: .top) }
+                    Task { await store.jumpTo(conversationId: conversationId, seq: firstSeq, mode: .top) }
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {

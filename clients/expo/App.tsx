@@ -6,10 +6,10 @@ import { apiBaseFromEnv, createApi } from './src/api';
 import { CalendarModal } from './src/components/CalendarModal';
 import { ConversationPicker } from './src/components/ConversationPicker';
 import { HistoryList } from './src/components/HistoryList';
-import { SearchBar, SearchResults } from './src/components/SearchPanel';
+import { ScopeSwitch, SearchBar, SearchResults } from './src/components/SearchPanel';
 import { HistoryStore } from './src/historyStore';
 import { colors } from './src/theme';
-import type { DayInfo } from './src/types';
+import type { DayConversation, DayInfo, GlobalDayInfo, SearchHit } from './src/types';
 import { useHistoryStore } from './src/useHistoryStore';
 
 const API_BASE = apiBaseFromEnv();
@@ -57,11 +57,13 @@ function Screen() {
     setResultsVisible(false);
     setSearchOpen(false);
   }, [store]);
+  // §8 rule 4: the hit's conversation_id is read *here*, at tap time — never captured when
+  // the list rendered. The hit list itself survives the jump (we only hide the overlay).
   const onPickHit = useCallback(
-    (seq: number) => {
+    (hit: SearchHit) => {
       Keyboard.dismiss();
       setResultsVisible(false);
-      void store.jumpTo(seq, 'center');
+      void store.jumpTo(hit.conversation_id, hit.seq, 'center');
     },
     [store],
   );
@@ -69,13 +71,26 @@ function Screen() {
   const openCalendar = useCallback(() => {
     Keyboard.dismiss();
     setCalendarOpen(true);
-    void store.loadDays();
-  }, [store]);
+  }, []);
+  // The calendar follows the scope: (re)load whenever it opens or the scope flips under it.
+  useEffect(() => {
+    if (calendarOpen) void store.loadDays();
+  }, [calendarOpen, state.scope, store]);
   const onPickDay = useCallback(
     (d: DayInfo) => {
+      const cid = store.getState().cid;
+      if (!cid) return;
       setCalendarOpen(false);
       setResultsVisible(false);
-      void store.jumpTo(d.first_seq, 'top');
+      void store.jumpTo(cid, d.first_seq, 'top');
+    },
+    [store],
+  );
+  const onPickConversationDay = useCallback(
+    (_day: GlobalDayInfo, c: DayConversation) => {
+      setCalendarOpen(false);
+      setResultsVisible(false);
+      void store.jumpTo(c.conversation_id, c.first_seq, 'top');
     },
     [store],
   );
@@ -154,10 +169,14 @@ function Screen() {
 
       <CalendarModal
         visible={calendarOpen}
+        scope={state.scope}
         days={state.days.list}
-        loading={state.days.loading}
+        globalDays={state.globalDays.list}
+        loading={state.scope === 'all' ? state.globalDays.loading : state.days.loading}
         onClose={() => setCalendarOpen(false)}
         onPickDay={onPickDay}
+        onPickConversationDay={onPickConversationDay}
+        scopeSwitch={<ScopeSwitch store={store} state={state} />}
       />
       <ConversationPicker
         visible={pickerOpen}

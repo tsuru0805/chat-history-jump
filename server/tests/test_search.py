@@ -239,3 +239,76 @@ def test_hit_carries_archived_flag_and_role(store: MessageStore, service: Histor
     hits = {h.seq: h for h in service.search("c1", "lighthouse").hits}
     assert hits[1].archived is True and hits[1].role == "assistant"
     assert hits[2].archived is False
+
+
+# ------------------------------------------------------- global cursor hardening
+@pytest.mark.parametrize(
+    "bad",
+    ["garbage", "nan:1", "inf:1", "-inf:1", "1.0:0", "1.0:-1", "1.0:", ":5", "1.0:abc",
+     "1.0:" + str(2**63), "1e400:1", "", None],
+)
+def test_global_cursor_rejects_junk(store: MessageStore, service: HistoryService, bad):
+    from chat_history_jump.service import parse_global_cursor
+
+    if bad in ("", None):
+        assert parse_global_cursor(bad) is None
+        return
+    with pytest.raises(ValidationError):
+        parse_global_cursor(bad)
+
+
+@pytest.mark.parametrize("cursor", ["1.0:1", "-0.0:3", "0.0:2", "1786757400.5:99"])
+def test_global_cursor_accepts_valid(cursor):
+    from chat_history_jump.service import parse_global_cursor
+
+    assert parse_global_cursor(cursor) is not None
+
+
+def test_global_cursor_roundtrips_exactly(store: MessageStore, service: HistoryService):
+    from chat_history_jump.service import format_global_cursor, parse_global_cursor
+
+    ts = 1786757400.123456789
+    assert parse_global_cursor(format_global_cursor(ts, 7)) == (ts, 7)
+
+
+def test_search_all_many_rows_same_timestamp_page_cleanly(store: MessageStore, service: HistoryService):
+    for i in range(1, 41):
+        put(store, i, f"lighthouse {i}", cid="a", created_at=500.0)  # ALL identical timestamps
+    seen, cur = [], None
+    while True:
+        r = service.search_all("lighthouse", limit=6, cursor=cur)
+        seen += [h.id for h in r.hits]
+        if not r.has_more:
+            break
+        cur = r.next_cursor
+    assert seen == sorted(seen, reverse=True)
+    assert len(seen) == len(set(seen)) == 40
+
+
+def test_global_search_uses_index(store: MessageStore, service: HistoryService):
+    put(store, 1, "lighthouse", created_at=1.0)
+    plan = "\n".join(
+        r["detail"] for r in store._conn.execute(
+            "EXPLAIN QUERY PLAN SELECT * FROM messages WHERE status='completed'"
+            " AND (created_at, id) < (?, ?) ORDER BY created_at DESC, id DESC LIMIT ?",
+            (1.0, 1, 5),
+        )
+    )
+    assert "idx_messages_global" in plan and "TEMP B-TREE" not in plan.upper(), plan
+    # and the un-cursored first page too
+    plan0 = "\n".join(
+        r["detail"] for r in store._conn.execute(
+            "EXPLAIN QUERY PLAN SELECT * FROM messages WHERE status='completed'"
+            " ORDER BY created_at DESC, id DESC LIMIT 5"
+        )
+    )
+    assert "idx_messages_global" in plan0 and "TEMP B-TREE" not in plan0.upper(), plan0
+
+
+def test_days_reads_stream_not_materialised(store: MessageStore, service: HistoryService):
+    import collections.abc
+
+    put(store, 1, "a")
+    assert isinstance(store.seq_created_pairs("c1"), collections.abc.Iterator)
+    assert isinstance(store.all_seq_created(), collections.abc.Iterator)
+    assert len(service.days("c1")) == 1 and len(service.days_all()) == 1

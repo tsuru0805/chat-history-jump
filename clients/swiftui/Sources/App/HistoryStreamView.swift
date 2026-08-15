@@ -6,10 +6,11 @@ import HistoryCore
 /// older when the first rows come into view, page newer at the bottom when `hasMoreAfter`.
 ///
 /// Anchor landing (docs §4): every layout signal we can get — the content size of the lazy
-/// stack (`onGeometryChange`), a change of the row array (`onChange(of: rows)`), and every
-/// row `onAppear` — calls `store.layoutChanged()`, which re-issues `scrollTo` while an anchor
-/// is pending and restarts the 160 ms settle timer. The store owns the timer and the
-/// generation; this view only forwards signals and performs the actual `proxy.scrollTo`.
+/// stack (a `GeometryReader` in the background feeding `ContentSizeKey`), a change of the row
+/// array (`onChange(of: rows)`), and every row `onAppear` — calls `store.layoutChanged()`,
+/// which re-issues `scrollTo` while an anchor is pending and restarts the 160 ms settle timer.
+/// The store owns the timer and the generation; this view only forwards signals and performs
+/// the actual `proxy.scrollTo`. (`onGeometryChange(for:)` would be tidier but is iOS 18+.)
 ///
 /// Viewport keeping on prepend (docs §6): `.scrollPosition(id:anchor:)` (iOS 17) bound to
 /// `positionID` — SwiftUI keeps the row identified by the binding at the same place when
@@ -45,12 +46,16 @@ struct HistoryStreamView: View {
                     }
                 }
                 .scrollTargetLayout()
-                .onGeometryChange(for: CGSize.self) { proxy in
-                    proxy.size
-                } action: { _ in
-                    // Content size changed: rows got measured, page merged, fonts settled…
-                    store.layoutChanged()
-                }
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(key: ContentSizeKey.self, value: geo.size)
+                    }
+                )
+            }
+            .onPreferenceChange(ContentSizeKey.self) { _ in
+                // Content size changed: rows got measured, a page merged, fonts settled…
+                // Delivered on the main thread; hop explicitly for strict-concurrency builds.
+                MainActor.assumeIsolated { store.layoutChanged() }
             }
             .scrollPosition(id: $positionID, anchor: .top)
             .overlay { emptyState }
@@ -150,6 +155,12 @@ struct HistoryStreamView: View {
         case .bottom: return .bottom
         }
     }
+}
+
+/// Content size of the lazy stack, used purely as an "layout changed" signal (docs §4).
+private struct ContentSizeKey: PreferenceKey {
+    static var defaultValue: CGSize { .zero }
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) { value = nextValue() }
 }
 
 struct DayDividerView: View {

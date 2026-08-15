@@ -34,7 +34,7 @@ client label the calendar and derive day headers the same way the server does.
 { "conversations": [ { "conversation_id": "demo", "count": 656,
                        "first_at": 1784131200.0, "last_at": 1786809010.0 } ] }
 ```
-Newest-activity first (ties by id). The "chat list" for multi-conversation apps; a
+Newest-activity first (ties by `conversation_id`). The "chat list" for multi-conversation apps; a
 convenience for demo clients otherwise.
 
 ---
@@ -56,13 +56,19 @@ else (deliberately identical to SQLite `LIKE`, so the SQL pre-filter and the pre
 can never disagree). `%`, `_`, `\`, quotes and newlines in `q` are literal.
 
 **Completeness**: with the default `prefilter: "like"` a SQL `LIKE` over the raw JSON
-narrows candidates before the precise match. That is complete only when the visible text
-of a row consists of *contiguous pieces of the stored JSON* (true for the default
-extractor and for hooks that only remove text) **and** the query does not span two
-content blocks (the default extractor joins blocks with `\n`, so `"foo\nbar"` across two
-blocks is a documented miss). If your hook rewrites text — normalises whitespace, decodes
-markup, joins blocks with spaces — run with `prefilter: "none"` (CLI `--prefilter none`):
-same contract, full scan newest-first, O(rows) per page.
+narrows candidates before the precise match. That is complete only if **every string that
+can match in the visible text also appears contiguously in `content_json`**. Two ways to
+break it, both easy to hit:
+
+* the query spans two content blocks — the default extractor joins blocks with `\n`, so
+  `"foo\nbar"` split across blocks never pre-filters;
+* the hook *removes* text and thereby joins what was apart — `"foo[hidden]bar"` becoming
+  `"foobar"` creates a match that is nowhere in the raw JSON. (Removal is not automatically
+  safe; only removal that cannot join two kept fragments is.)
+
+Whenever your hook removes or rewrites anything, or completeness matters more than speed,
+run with `prefilter: "none"` (CLI `--prefilter none`): identical contract, full scan
+newest-first, O(rows) per page. `GET /health` reports which mode is active.
 
 ```json
 {
@@ -191,6 +197,12 @@ Tapping a hit = open `conversation_id` at `context?anchor_seq=<seq>` (the client
 `jumpTo(conversation_id, seq, 'center')`). `seq` in a global hit is that conversation's
 seq — never compare seqs across conversations. The cursor's format may change; treat it
 as a token.
+
+**Paging is not a snapshot.** Cursors are keysets, not transactions: a message written
+while the user pages is simply newer than the cursor, so it appears on no later page (and
+a row inserted *behind* the cursor does show up). For a history browser that is the right
+trade — pages never shift under the reader — but do not use these endpoints to build an
+exactly-once export.
 
 ### `GET /days`
 

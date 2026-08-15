@@ -31,7 +31,7 @@ import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Optional, Sequence
+from typing import Callable, Iterable, Iterator, Optional, Sequence
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -47,6 +47,9 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages(conversation_id, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conversation_id, created_at);
+-- cross-conversation search pages by (created_at, id) DESC; without this index every
+-- batch is a full scan plus a temp sort.
+CREATE INDEX IF NOT EXISTS idx_messages_global ON messages(status, created_at DESC, id DESC);
 """
 
 
@@ -231,27 +234,33 @@ class MessageStore:
             params.append(like_pattern)
         if cursor is not None:
             c, i = cursor
-            sql += " AND (created_at < ? OR (created_at = ? AND id < ?))"
-            params.extend([c, c, i])
+            # row-value comparison: uses idx_messages_global directly
+            sql += " AND (created_at, id) < (?, ?)"
+            params.extend([c, i])
         sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
         params.append(batch)
         return [self._row(r) for r in self._conn.execute(sql, params).fetchall()]
 
-    def all_seq_created(self) -> list[tuple[str, int, float]]:
-        """(conversation_id, seq, created_at) of every completed row — input for global /days."""
-        rows = self._conn.execute(
+    def all_seq_created(self) -> Iterator[tuple[str, int, float]]:
+        """(conversation_id, seq, created_at) of every completed row — input for global /days.
+
+        Streams: a calendar over a million-row history must not materialise a million
+        tuples first."""
+        cur = self._conn.execute(
             "SELECT conversation_id, seq, created_at FROM messages WHERE status='completed'"
             " ORDER BY conversation_id, seq"
-        ).fetchall()
-        return [(r["conversation_id"], r["seq"], r["created_at"]) for r in rows]
+        )
+        for r in cur:
+            yield (r["conversation_id"], r["seq"], r["created_at"])
 
-    def seq_created_pairs(self, conversation_id: str) -> list[tuple[int, float]]:
-        """(seq, created_at) of every completed row, ordered by seq — input for /days."""
-        rows = self._conn.execute(
-            "SELECT seq, created_at FROM messages WHERE conversation_id=? AND status='completed' ORDER BY seq"
-            , (conversation_id,)
-        ).fetchall()
-        return [(r["seq"], r["created_at"]) for r in rows]
+    def seq_created_pairs(self, conversation_id: str) -> Iterator[tuple[int, float]]:
+        """(seq, created_at) of every completed row, ordered by seq — input for /days. Streams."""
+        cur = self._conn.execute(
+            "SELECT seq, created_at FROM messages WHERE conversation_id=? AND status='completed' ORDER BY seq",
+            (conversation_id,),
+        )
+        for r in cur:
+            yield (r["seq"], r["created_at"])
 
     def latest_seq(self, conversation_id: str) -> Optional[int]:
         r = self._conn.execute(

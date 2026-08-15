@@ -27,21 +27,50 @@ public struct PendingAnchor: Equatable, Sendable {
     }
 }
 
-/// §1 `search`
+/// §8 `scope` — which search/calendar the UI is showing.
+public enum SearchScope: String, Equatable, CaseIterable, Sendable {
+    /// `/conversations/{cid}/search` + `/conversations/{cid}/days`
+    case conversation
+    /// `/search` + `/days`
+    case all
+}
+
+/// §8 rule 2: "the cursor type follows the scope". Making the two cursors *different cases of
+/// one enum* is what physically stops a `before_seq=<int>` from being sent to `/search`
+/// (which wants an opaque string) after a scope switch.
+public enum SearchCursor: Equatable, Sendable {
+    /// per-conversation paging cursor: the seq of the last hit on the page
+    case beforeSeq(Int)
+    /// global paging cursor: `next_cursor`, opaque — passed back verbatim
+    case token(String)
+}
+
+/// §1 `search`. One state object; `scope` (on the store) decides which endpoint fills it, and
+/// every scope switch resets hits + cursor + generation (§8 rule 2).
 public struct SearchState: Equatable, Sendable {
     public var query = ""
     public var hits: [SearchHit] = []
     public var hasMore = false
-    public var cursor: Int? = nil
+    public var cursor: SearchCursor? = nil
     public var gen = 0
     public var loading = false
     public var error: String? = nil
     public init() {}
 }
 
-/// §1 `days`
+/// §1 `days` for the per-conversation calendar. Belongs to a `cid` (§8 rule 3).
 public struct DaysState: Equatable, Sendable {
     public var list: [DayEntry] = []
+    public var gen = 0
+    public var loading = false
+    public var error: String? = nil
+    public init() {}
+}
+
+/// The cross-conversation calendar (`GET /days`). Independent of `cid`, so a conversation
+/// switch must *not* clear it.
+public struct GlobalDaysState: Equatable, Sendable {
+    public var list: [GlobalDayEntry] = []
     public var gen = 0
     public var loading = false
     public var error: String? = nil
@@ -76,8 +105,11 @@ public final class HistoryStore {
     public private(set) var pendingAnchor: PendingAnchor?
     /// Row to highlight after a jump (§2 `flash`), cleared after `flashDuration`.
     public private(set) var flashSeq: Int?
+    /// §8: which search/calendar the UI shows. The stream is always one conversation.
+    public private(set) var scope: SearchScope = .conversation
     public private(set) var search = SearchState()
     public private(set) var days = DaysState()
+    public private(set) var globalDays = GlobalDaysState()
     public private(set) var conversations: [ConversationSummary] = []
     public private(set) var keyer = DayKeyer(timeZone: .current, dayStartHour: 0)
     public private(set) var lastError: String?
@@ -92,6 +124,9 @@ public final class HistoryStore {
     @ObservationIgnored private var debounceWork: ScheduledWork?
     @ObservationIgnored private var flashWork: ScheduledWork?
     @ObservationIgnored private let locale: Locale
+    /// The debounced search request the last keystroke / scope switch started, if any. The
+    /// UI never needs it; tests await it instead of sleeping.
+    @ObservationIgnored public private(set) var searchTask: Task<Void, Never>?
 
     public init(api: HistoryAPI,
                 scheduler: WorkScheduler,
@@ -108,6 +143,10 @@ public final class HistoryStore {
         self.flashDuration = flashDuration
         self.locale = locale
     }
+
+    /// True when the backend has more than one conversation — the scope control is disabled
+    /// otherwise (§8, last paragraph).
+    public var supportsGlobalScope: Bool { conversations.count > 1 }
 
     // MARK: - bootstrap (health + conversations, then open)
 
@@ -134,6 +173,9 @@ public final class HistoryStore {
 
     // MARK: - §2 open(cid)
 
+    /// Explicit conversation switch (the picker). Unlike `jumpTo`, this starts a fresh stream
+    /// at the newest message and — when the UI is in per-conversation scope — clears the
+    /// search that belonged to the old conversation.
     public func open(_ newCid: String) async {
         gen += 1
         let g = gen
@@ -145,8 +187,10 @@ public final class HistoryStore {
         pendingAnchor = nil
         flashSeq = nil
         lastError = nil
-        // §3: a conversation switch bumps search.gen and days.gen too.
-        resetSearch()
+        // §3 / §8 rule 3: a conversation switch bumps days.gen and drops the per-cid list.
+        // The *global* calendar and, in "all chats" scope, the hit list belong to no cid and
+        // survive (§8 rule 4).
+        if scope == .conversation { resetSearch() }
         days.gen += 1
         days.list = []
         days.loading = false
@@ -169,17 +213,36 @@ public final class HistoryStore {
         }
     }
 
-    // MARK: - §2 jumpTo(seq, mode)
+    // MARK: - §2 / §8 jumpTo(conversationId, seq, mode)
 
+    /// Jump inside the open conversation (a per-conversation hit, or a day in the
+    /// per-conversation calendar).
     public func jumpTo(seq: Int, mode: AnchorMode) async {
-        gen += 1
+        await jumpTo(conversationId: nil, seq: seq, mode: mode)
+    }
+
+    /// §8: `jumpTo(conversationId, seq, mode)`. Switching `cid` bumps `gen` exactly like a
+    /// jump does — one bump covers switch + jump — and drops the per-conversation day list.
+    /// The search results are deliberately **not** cleared: the user usually wants the next
+    /// hit, which may live in yet another conversation (§8 rule 4).
+    public func jumpTo(conversationId: String?, seq: Int, mode: AnchorMode) async {
+        let target = (conversationId?.isEmpty == false) ? conversationId! : cid
+        if target != cid {
+            cid = target                              // switch first
+            days.gen += 1                             // §8 rule 3: that calendar belonged to the old cid
+            days.list = []
+            days.loading = false
+            days.error = nil
+        }
+        gen += 1                                      // one bump covers switch + jump
         let g = gen
         cancelSettle()                                 // §4 rule 4
+        lastError = nil
         let before = mode == .top ? 0 : page / 2
         let after = mode == .top ? page : page / 2
         loadingStream = true
         do {
-            let resp = try await api.context(cid: cid, anchorSeq: seq, before: before, after: after)
+            let resp = try await api.context(cid: target, anchorSeq: seq, before: before, after: after)
             guard g == gen else { return }
             setMessages(resp.messages)                 // §5 REPLACE, don't merge
             hasMoreBefore = resp.hasMoreBefore
@@ -193,6 +256,12 @@ public final class HistoryStore {
             loadingStream = false
             lastError = Self.describe(error, emptyHint: "Nothing to jump to.")
         }
+    }
+
+    /// Tapping a hit: the conversation id is read **now**, from the hit, not captured when the
+    /// list was rendered (§8 rule 4).
+    public func jumpToHit(_ hit: SearchHit) async {
+        await jumpTo(conversationId: hit.conversationId, seq: hit.seq, mode: .center)
     }
 
     // MARK: - §2 loadOlder / loadNewer
@@ -234,7 +303,32 @@ public final class HistoryStore {
         }
     }
 
-    // MARK: - §2 search
+    // MARK: - §2 / §8 search
+
+    /// §8 rule 2: switching scope resets hits + cursor + generation, so a response issued
+    /// against the other endpoint can never land, and the cursor of the wrong type is gone.
+    /// The typed query survives (the user is looking for the same thing, elsewhere).
+    public func setScope(_ newScope: SearchScope) {
+        guard newScope != scope else { return }
+        scope = newScope
+        debounceWork?.cancel()
+        debounceWork = nil
+        let q = search.query
+        var s = SearchState()
+        s.query = q
+        s.gen = search.gen + 1
+        search = s
+        // Both calendars are generation-guarded too, so an in-flight response for the scope we
+        // just left cannot paint over the one we switched to.
+        days.gen += 1
+        globalDays.gen += 1
+        guard !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let sg = search.gen
+        debounceWork = scheduler.schedule(after: debounce) { [weak self] in
+            guard let self, sg == self.search.gen else { return }
+            self.searchTask = Task { await self.runSearch(query: q, gen: sg) }
+        }
+    }
 
     /// Called on every keystroke. Updates `search.query` synchronously (so a bound text field
     /// never sees a stale value — pitfalls #13), then debounces the *request*.
@@ -254,19 +348,34 @@ public final class HistoryStore {
         }
         debounceWork = scheduler.schedule(after: debounce) { [weak self] in
             guard let self, sg == self.search.gen else { return }
-            Task { await self.runSearch(query: q, gen: sg) }
+            self.searchTask = Task { await self.runSearch(query: q, gen: sg) }
         }
     }
 
     private func runSearch(query: String, gen sg: Int) async {
+        let issuedScope = scope
         search.loading = true
         search.error = nil
         do {
-            let resp = try await api.search(cid: cid, query: query, limit: searchLimit, beforeSeq: nil)
-            guard sg == search.gen else { return }     // query changed while in flight
-            search.hits = resp.hits
-            search.hasMore = resp.hasMore
-            search.cursor = resp.nextBeforeSeq
+            let hits: [SearchHit]
+            let hasMore: Bool
+            let cursor: SearchCursor?
+            switch issuedScope {
+            case .conversation:
+                let resp = try await api.search(cid: cid, query: query, limit: searchLimit, beforeSeq: nil)
+                hits = resp.hits
+                hasMore = resp.hasMore
+                cursor = resp.nextBeforeSeq.map(SearchCursor.beforeSeq)
+            case .all:
+                let resp = try await api.searchAll(query: query, limit: searchLimit, cursor: nil)
+                hits = resp.hits
+                hasMore = resp.hasMore
+                cursor = resp.nextCursor.map(SearchCursor.token)
+            }
+            guard sg == search.gen else { return }     // query (or scope) changed while in flight
+            search.hits = hits
+            search.hasMore = hasMore
+            search.cursor = cursor
             search.loading = false
         } catch {
             guard sg == search.gen else { return }
@@ -278,13 +387,33 @@ public final class HistoryStore {
     public func searchLoadMore() async {
         guard !search.loading, search.hasMore, let cursor = search.cursor else { return }
         let sg = search.gen
+        let query = search.query
         search.loading = true
         do {
-            let resp = try await api.search(cid: cid, query: search.query, limit: searchLimit, beforeSeq: cursor)
+            let hits: [SearchHit]
+            let hasMore: Bool
+            let next: SearchCursor?
+            switch (scope, cursor) {
+            case let (.conversation, .beforeSeq(seq)):
+                let resp = try await api.search(cid: cid, query: query, limit: searchLimit, beforeSeq: seq)
+                hits = resp.hits
+                hasMore = resp.hasMore
+                next = resp.nextBeforeSeq.map(SearchCursor.beforeSeq)
+            case let (.all, .token(token)):
+                let resp = try await api.searchAll(query: query, limit: searchLimit, cursor: token)
+                hits = resp.hits
+                hasMore = resp.hasMore
+                next = resp.nextCursor.map(SearchCursor.token)
+            default:
+                // Cursor type does not match the scope: a scope switch raced us. Drop it
+                // rather than page nonsense (§8 rule 2).
+                search.loading = false
+                return
+            }
             guard sg == search.gen else { return }
-            search.hits += resp.hits
-            search.hasMore = resp.hasMore
-            search.cursor = resp.nextBeforeSeq
+            search.hits += hits
+            search.hasMore = hasMore
+            search.cursor = next
             search.loading = false
         } catch {
             guard sg == search.gen else { return }
@@ -295,6 +424,14 @@ public final class HistoryStore {
 
     // MARK: - §2 days.load()
 
+    /// Loads whichever calendar the current scope shows.
+    public func loadCalendar() async {
+        switch scope {
+        case .conversation: await loadDays()
+        case .all: await loadGlobalDays()
+        }
+    }
+
     public func loadDays() async {
         days.gen += 1
         let dg = days.gen
@@ -302,13 +439,30 @@ public final class HistoryStore {
         days.error = nil
         do {
             let list = try await api.days(cid: cid)
-            guard dg == days.gen else { return }
+            guard dg == days.gen else { return }       // §8 rule 3: cid changed under us
             days.list = list
             days.loading = false
         } catch {
             guard dg == days.gen else { return }
             days.loading = false
             days.error = Self.describe(error, emptyHint: nil)
+        }
+    }
+
+    public func loadGlobalDays() async {
+        globalDays.gen += 1
+        let dg = globalDays.gen
+        globalDays.loading = true
+        globalDays.error = nil
+        do {
+            let list = try await api.daysAll()
+            guard dg == globalDays.gen else { return }
+            globalDays.list = list
+            globalDays.loading = false
+        } catch {
+            guard dg == globalDays.gen else { return }
+            globalDays.loading = false
+            globalDays.error = Self.describe(error, emptyHint: nil)
         }
     }
 

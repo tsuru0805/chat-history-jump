@@ -113,6 +113,36 @@ button {
   line-height: 1;
   padding: 2px 6px;
 }
+/* scope segmented control (§8) */
+.segmented {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+  flex: none;
+}
+.seg {
+  border: 0;
+  background: var(--bg);
+  padding: 5px 9px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.seg + .seg {
+  border-left: 1px solid var(--line);
+}
+.seg.on {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.seg:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .icon-btn {
   display: inline-flex;
   align-items: center;
@@ -186,6 +216,24 @@ button {
   content: '';
   flex: 1;
   border-top: 1px solid var(--line);
+}
+
+/* purely informational (pitfall #7) — paging does not change at the boundary */
+.archive-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0 8px;
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.archive-divider::before,
+.archive-divider::after {
+  content: '';
+  flex: 1;
+  border-top: 1px dashed var(--line);
 }
 
 .row {
@@ -330,6 +378,18 @@ button {
   font-weight: 600;
   text-transform: capitalize;
 }
+.conv-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--user);
+  color: var(--fg);
+  font-weight: 600;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .hit-snippet {
   display: block;
   white-space: nowrap;
@@ -359,6 +419,13 @@ button {
 @media (max-width: 860px) {
   .brand {
     display: none;
+  }
+  .conv-picker {
+    max-width: 120px;
+  }
+  .seg {
+    padding: 5px 6px;
+    font-size: 11px;
   }
   .panel {
     position: absolute;
@@ -456,6 +523,51 @@ button {
   border-radius: 50%;
   background: var(--accent);
 }
+.cal-cell.selected {
+  background: var(--user);
+  outline: 1px solid var(--accent);
+}
+
+/* §8: the conversations active on a global calendar day */
+.cal-day-convs {
+  margin-top: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+}
+.cal-day-title {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.cal-day-convs ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 150px;
+  overflow-y: auto;
+}
+.cal-conv {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  padding: 5px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.cal-conv:hover {
+  background: var(--bg);
+}
+.cal-conv-count {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 .cal-foot {
   margin-top: 6px;
   text-align: center;

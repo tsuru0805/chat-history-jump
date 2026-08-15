@@ -1,15 +1,23 @@
 import SwiftUI
 import HistoryCore
 
-/// Month grid over `GET /days`. Marked days are the server's `YYYY-MM-DD` strings; nothing is
-/// re-derived from `created_at` (pitfalls #5). Tap a marked day → `jumpTo(first_seq, .top)`.
+/// Month grid over `GET /conversations/{cid}/days` ("This chat") or `GET /days` ("All chats",
+/// docs §8). Marked days are the server's `YYYY-MM-DD` strings; nothing is re-derived from
+/// `created_at` (pitfalls #5).
+///
+/// * per-conversation scope: tap a day → `jumpTo(first_seq, .top)`.
+/// * global scope: tap a day → the conversations active that day; tap one →
+///   `jumpTo(conversation_id, first_seq, .top)`.
 struct CalendarSheet: View {
     let store: HistoryStore
-    let onPick: (Int) -> Void
+    /// `(conversationId, seq)` — `nil` id means "the conversation already open".
+    let onPick: (String?, Int) -> Void
 
     @Environment(\.dismiss) private var dismiss
     /// Month being shown; nil until the user navigates (then it follows the data / today).
     @State private var shownMonth: YearMonth?
+    /// Global scope only: the day whose conversation list is expanded.
+    @State private var selectedDay: GlobalDayEntry?
 
     private var calendar: Calendar {
         var c = Calendar(identifier: .gregorian)
@@ -17,25 +25,63 @@ struct CalendarSheet: View {
         return c
     }
 
-    private var daysByKey: [String: DayEntry] {
-        Dictionary(store.days.list.map { ($0.day, $0) }, uniquingKeysWith: { a, _ in a })
+    /// One shape for both calendars: count for the badge, plus what a tap does.
+    private struct DayInfo {
+        let count: Int
+        let firstSeq: Int?              // per-conversation scope
+        let global: GlobalDayEntry?     // global scope
+    }
+
+    private var daysByKey: [String: DayInfo] {
+        switch store.scope {
+        case .conversation:
+            return Dictionary(store.days.list.map {
+                ($0.day, DayInfo(count: $0.count, firstSeq: $0.firstSeq, global: nil))
+            }, uniquingKeysWith: { a, _ in a })
+        case .all:
+            return Dictionary(store.globalDays.list.map {
+                ($0.day, DayInfo(count: $0.count, firstSeq: nil, global: $0))
+            }, uniquingKeysWith: { a, _ in a })
+        }
+    }
+
+    private var lastDayKey: String? {
+        store.scope == .all ? store.globalDays.list.last?.day : store.days.list.last?.day
+    }
+
+    private var dayCount: Int {
+        store.scope == .all ? store.globalDays.list.count : store.days.list.count
+    }
+
+    private var loading: Bool {
+        store.scope == .all ? store.globalDays.loading : store.days.loading
+    }
+
+    private var loadError: String? {
+        store.scope == .all ? store.globalDays.error : store.days.error
     }
 
     private var currentMonth: YearMonth {
         if let shownMonth { return shownMonth }
-        if let last = store.days.list.last, let c = DayKeyer.components(of: last.day) {
+        if let last = lastDayKey, let c = DayKeyer.components(of: last) {
             return YearMonth(year: c.year, month: c.month)
         }
         let c = calendar.dateComponents([.year, .month], from: Date())
         return YearMonth(year: c.year ?? 2000, month: c.month ?? 1)
     }
 
+    private var scopeBinding: Binding<SearchScope> {
+        Binding(get: { store.scope }, set: { store.setScope($0) })
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
+                scopePicker
                 monthHeader
                 weekdayHeader
                 grid
+                dayDetail
                 Spacer(minLength: 0)
                 footer
             }
@@ -48,9 +94,23 @@ struct CalendarSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .task { await store.loadDays() }
+            .task { await store.loadCalendar() }
+            .onChange(of: store.scope) { _, _ in
+                selectedDay = nil
+                Task { await store.loadCalendar() }
+            }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private var scopePicker: some View {
+        Picker("Scope", selection: scopeBinding) {
+            Text("This chat").tag(SearchScope.conversation)
+            Text("All chats").tag(SearchScope.all)
+        }
+        .pickerStyle(.segmented)
+        .disabled(!store.supportsGlobalScope)
+        .accessibilityIdentifier("calendarScopePicker")
     }
 
     private var monthHeader: some View {
@@ -95,9 +155,17 @@ struct CalendarSheet: View {
             ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
                 if let day = cell {
                     let key = DayKeyer.format(year: month.year, month: month.month, day: day)
-                    let entry = byKey[key]
-                    DayCell(day: day, entry: entry) {
-                        if let entry { onPick(entry.firstSeq) }
+                    let info = byKey[key]
+                    DayCell(day: day,
+                            count: info?.count,
+                            selected: selectedDay?.day == key) {
+                        guard let info else { return }
+                        if let g = info.global {
+                            // Global calendar: show that day's conversations (§8).
+                            selectedDay = (selectedDay?.day == g.day) ? nil : g
+                        } else if let seq = info.firstSeq {
+                            onPick(nil, seq)
+                        }
                     }
                 } else {
                     Color.clear.frame(height: 40)
@@ -106,14 +174,47 @@ struct CalendarSheet: View {
         }
     }
 
+    /// Global scope: the conversations active on the tapped day. Tapping one is
+    /// `jumpTo(conversation_id, first_seq, 'top')`.
+    @ViewBuilder
+    private var dayDetail: some View {
+        if let day = selectedDay, store.scope == .all {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("\(store.keyer.label(forKey: day.day)) · \(day.count) messages")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(day.conversations) { c in
+                    Button {
+                        onPick(c.conversationId, c.firstSeq)
+                    } label: {
+                        HStack {
+                            Text(c.conversationId).font(.callout.weight(.medium))
+                            Spacer()
+                            Text("\(c.count)").font(.caption).foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2).foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color(.secondarySystemBackground),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityIdentifier("dayConversations")
+        }
+    }
+
     private var footer: some View {
         Group {
-            if store.days.loading && store.days.list.isEmpty {
+            if loading && dayCount == 0 {
                 ProgressView()
-            } else if let err = store.days.error {
+            } else if let err = loadError {
                 Text(err).foregroundStyle(.secondary)
             } else {
-                Text("\(store.days.list.count) days with messages · times in \(store.keyer.timeZone.identifier), day starts at \(String(format: "%02d:00", store.keyer.dayStartHour))")
+                Text("\(dayCount) days with messages" + (store.scope == .all ? " (all chats)" : " in \(store.cid)") + " · times in \(store.keyer.timeZone.identifier), day starts at \(String(format: "%02d:00", store.keyer.dayStartHour))")
             }
         }
         .font(.caption)
@@ -156,17 +257,18 @@ struct YearMonth: Equatable {
 
 private struct DayCell: View {
     let day: Int
-    let entry: DayEntry?
+    let count: Int?
+    let selected: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             VStack(spacing: 2) {
                 Text("\(day)")
-                    .font(.body.weight(entry == nil ? .regular : .semibold))
-                    .foregroundStyle(entry == nil ? Color.secondary.opacity(0.5) : Color.primary)
-                if let entry {
-                    Text("\(entry.count)")
+                    .font(.body.weight(count == nil ? .regular : .semibold))
+                    .foregroundStyle(count == nil ? Color.secondary.opacity(0.5) : Color.primary)
+                if let count {
+                    Text("\(count)")
                         .font(.system(size: 9))
                         .foregroundStyle(.secondary)
                 } else {
@@ -175,11 +277,11 @@ private struct DayCell: View {
             }
             .frame(maxWidth: .infinity)
             .frame(height: 40)
-            .background(entry == nil ? Color.clear : Color.accentColor.opacity(0.15),
+            .background(count == nil ? Color.clear : Color.accentColor.opacity(selected ? 0.4 : 0.15),
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
-        .disabled(entry == nil)
-        .accessibilityLabel(entry == nil ? "\(day), no messages" : "\(day), \(entry!.count) messages")
+        .disabled(count == nil)
+        .accessibilityLabel(count == nil ? "\(day), no messages" : "\(day), \(count!) messages")
     }
 }

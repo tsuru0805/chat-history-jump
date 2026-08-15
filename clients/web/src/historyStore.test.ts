@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HistoryStore, PAGE, QUIET_MS, DEBOUNCE_MS, type Platform } from './historyStore'
-import type { Api, ContextResponse, Day, Message, SearchResponse } from './types'
+import type {
+  Api,
+  ContextResponse,
+  Day,
+  GlobalDay,
+  GlobalSearchResponse,
+  Message,
+  SearchResponse,
+} from './types'
 import { dayKey } from './time'
 
 // ---- fakes ---------------------------------------------------------------------------
@@ -60,7 +68,7 @@ function contextOf(
 }
 
 interface Call {
-  kind: 'context' | 'search' | 'days'
+  kind: 'context' | 'search' | 'searchAll' | 'days' | 'daysAll'
   cid: string
   params: Record<string, unknown>
   d: { resolve: (v: never) => void; reject: (e: unknown) => void }
@@ -69,42 +77,38 @@ interface Call {
 /** Manual API: every call returns a deferred the test resolves explicitly (or auto-answers). */
 function fakeApi(corpus = makeCorpus()) {
   const calls: Call[] = []
+  const push = <T>(kind: Call['kind'], cid: string, params: Record<string, unknown>) => {
+    const d = deferred<T>()
+    calls.push({ kind, cid, params, d: d as never })
+    return d.promise
+  }
   const api: Api = {
     health: async () => ({ ok: true, tz: 'Asia/Tokyo', day_start_hour: 4 }),
     conversations: async () => [
       { conversation_id: 'a', count: corpus.length, first_at: 0, last_at: 1 },
       { conversation_id: 'b', count: 6, first_at: 0, last_at: 1 },
     ],
-    context: (cid, params) => {
-      const d = deferred<ContextResponse>()
-      calls.push({ kind: 'context', cid, params, d: d as never })
-      return d.promise
-    },
-    search: (cid, params) => {
-      const d = deferred<SearchResponse>()
-      calls.push({ kind: 'search', cid, params, d: d as never })
-      return d.promise
-    },
-    days: (cid) => {
-      const d = deferred<Day[]>()
-      calls.push({ kind: 'days', cid, params: {}, d: d as never })
-      return d.promise
-    },
+    context: (cid, params) => push<ContextResponse>('context', cid, params),
+    search: (cid, params) => push<SearchResponse>('search', cid, params),
+    searchAll: (params) => push<GlobalSearchResponse>('searchAll', '*', params),
+    days: (cid) => push<Day[]>('days', cid, {}),
+    daysAll: () => push<GlobalDay[]>('daysAll', '*', {}),
   }
   const last = (kind?: Call['kind']) => {
     const list = kind ? calls.filter((c) => c.kind === kind) : calls
     return list[list.length - 1]
   }
+  const of = (kind: Call['kind']) => calls.filter((c) => c.kind === kind)
   /** Answer the i-th call (default: last) from the corpus. */
   const answer = async (call: Call = last()) => {
     if (call.kind === 'context') {
       call.d.resolve(contextOf(corpus, call.params as never) as never)
-    } else if (call.kind === 'days') {
+    } else if (call.kind === 'days' || call.kind === 'daysAll') {
       call.d.resolve([] as never)
     }
     await flush()
   }
-  return { api, calls, last, answer, corpus }
+  return { api, calls, last, of, answer, corpus }
 }
 
 function fakePlatform() {
@@ -126,6 +130,19 @@ async function flush() {
 }
 
 const seqs = (s: HistoryStore) => s.getState().messages.map((m) => m.seq)
+
+/** A search hit, per docs/api.md (both endpoints carry conversation_id). */
+const hit = (seq: number, cid = 'a', match = 'ab') => ({
+  conversation_id: cid,
+  seq,
+  id: seq,
+  role: 'user',
+  created_at: 1_786_000_000 + seq,
+  archived: false,
+  snippet_before: 'x ',
+  snippet_match: match,
+  snippet_after: ' y',
+})
 
 // ---- tests ---------------------------------------------------------------------------
 
@@ -194,7 +211,7 @@ describe('HistoryStore', () => {
     const o = store.open('a')
     await f.answer()
     await o
-    const j = store.jumpTo(50, 'center') // 50 is a hole → server snaps to 49 (older wins ties)
+    const j = store.jumpHere(50, 'center') // 50 is a hole → server snaps to 49 (older wins ties)
     expect(f.last().params).toEqual({ anchor_seq: 50, before: PAGE / 2, after: PAGE / 2 })
     await f.answer()
     await j
@@ -218,7 +235,7 @@ describe('HistoryStore', () => {
     const o = store.open('a')
     await f.answer()
     await o
-    void store.jumpTo(9, 'top')
+    void store.jumpHere(9, 'top')
     expect(f.last().params).toEqual({ anchor_seq: 9, before: 0, after: PAGE })
   })
 
@@ -289,7 +306,7 @@ describe('HistoryStore', () => {
     vi.advanceTimersByTime(QUIET_MS + 10)
     expect(p.scrolls.length).toBe(before)
     // user jumps elsewhere while the page is still in flight
-    const j = store.jumpTo(100, 'center')
+    const j = store.jumpHere(100, 'center')
     await f.answer(f.last())
     await j
     const afterJump = seqs(store)
@@ -305,7 +322,7 @@ describe('HistoryStore', () => {
     const o = store.open('a')
     await f.answer()
     await o
-    const j = store.jumpTo(100, 'center')
+    const j = store.jumpHere(100, 'center')
     await f.answer()
     await j
     const lastBefore = seqs(store)[seqs(store).length - 1]
@@ -326,7 +343,7 @@ describe('HistoryStore', () => {
     const o = store.open('a')
     await f.answer()
     await o
-    const j = store.jumpTo(120, 'center')
+    const j = store.jumpHere(120, 'center')
     await f.answer()
     await j
     for (let i = 0; i < 5; i++) {
@@ -347,13 +364,13 @@ describe('HistoryStore', () => {
     const o = store.open('a')
     await f.answer()
     await o
-    const ja = store.jumpTo(80, 'center')
+    const ja = store.jumpHere(80, 'center')
     await f.answer()
     await ja
     store.onLayoutChanged() // A's timer armed (gen 2)
     expect(store.armedSettleGen).toBe(2)
     vi.advanceTimersByTime(QUIET_MS - 5)
-    const jb = store.jumpTo(150, 'top') // cancels A's timer
+    const jb = store.jumpHere(150, 'top') // cancels A's timer
     expect(store.armedSettleGen).toBe(-1)
     await f.answer()
     await jb
@@ -373,7 +390,7 @@ describe('HistoryStore', () => {
     const o = store.open('a')
     await f.answer()
     await o
-    const j = store.jumpTo(80, 'center')
+    const j = store.jumpHere(80, 'center')
     const jumpCall = f.last()
     const o2 = store.open('b')
     const openCall = f.last()
@@ -423,10 +440,6 @@ describe('HistoryStore', () => {
     vi.advanceTimersByTime(DEBOUNCE_MS)
     const c2 = f.last()
     expect(c1).not.toBe(c2)
-    const hit = (seq: number) => ({
-      seq, id: seq, role: 'user', created_at: 1, archived: false,
-      snippet_before: 'x ', snippet_match: 'ab', snippet_after: ' y',
-    })
     c2.d.resolve({ hits: [hit(3)], has_more: false, next_before_seq: null } as never)
     await flush()
     expect(store.getState().search.hits.map((h) => h.seq)).toEqual([3])
@@ -445,16 +458,12 @@ describe('HistoryStore', () => {
     await o
     store.setQuery('q')
     vi.advanceTimersByTime(DEBOUNCE_MS)
-    const hit = (seq: number) => ({
-      seq, id: seq, role: 'user', created_at: 1, archived: false,
-      snippet_before: '', snippet_match: 'q', snippet_after: '',
-    })
     f.last().d.resolve({ hits: [hit(9), hit(7)], has_more: true, next_before_seq: 7 } as never)
     await flush()
     const lm = store.loadMoreHits()
     expect(f.last().params).toEqual({ q: 'q', limit: 20, before_seq: 7 })
     void store.loadMoreHits() // guarded while loading
-    expect(f.calls.filter((c) => c.kind === 'search').length).toBe(2)
+    expect(f.of('search').length).toBe(2)
     f.last().d.resolve({ hits: [hit(5)], has_more: false, next_before_seq: null } as never)
     await lm
     expect(store.getState().search.hits.map((h) => h.seq)).toEqual([9, 7, 5])
@@ -485,6 +494,235 @@ describe('HistoryStore', () => {
     await d1
     expect(store.getState().days.list.map((d) => d.day)).toEqual(['2026-08-08'])
     expect(store.getState().days.loading).toBe(false)
+  })
+})
+
+// ---- §8 across conversations -----------------------------------------------------------
+
+describe('HistoryStore §8 (more than one conversation)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  async function opened() {
+    const f = fakeApi()
+    const p = fakePlatform()
+    const store = new HistoryStore(f.api, p.platform)
+    const o = store.open('a')
+    await f.answer()
+    await o
+    return { f, p, store }
+  }
+
+  it('scope switch resets hits + cursor + generation and re-runs the query on the other endpoint', async () => {
+    const { f, store } = await opened()
+    store.setQuery('ab')
+    vi.advanceTimersByTime(DEBOUNCE_MS)
+    f.last('search').d.resolve({ hits: [hit(9)], has_more: true, next_before_seq: 9 } as never)
+    await flush()
+    expect(store.getState().search.hits.length).toBe(1)
+    expect(store.getState().search.cursor).toBe(9)
+
+    store.setScope('all')
+    const s = store.getState()
+    expect(s.scope).toBe('all')
+    expect(s.search.hits).toEqual([]) // both searches reset (rule 2)
+    expect(s.search.cursor).toBeNull()
+    expect(s.searchAll.hits).toEqual([])
+    expect(s.searchAll.cursor).toBeNull()
+    expect(s.searchAll.query).toBe('ab') // the typed text survives
+    // re-run immediately on the *global* endpoint, no debounce (nothing was typed)
+    const call = f.last()
+    expect(call.kind).toBe('searchAll')
+    expect(call.params).toEqual({ q: 'ab', limit: 20 })
+    call.d.resolve({
+      hits: [hit(1, 'trip-planning'), hit(382, 'demo')],
+      has_more: true,
+      next_cursor: '1786435200.0:660',
+    } as never)
+    await flush()
+    expect(store.getState().searchAll.hits.map((h) => h.conversation_id)).toEqual([
+      'trip-planning',
+      'demo',
+    ])
+    expect(store.getState().searchAll.cursor).toBe('1786435200.0:660')
+    expect(store.getState().search.hits).toEqual([]) // the other scope stays empty
+  })
+
+  it('the cursor type follows the scope: global paging sends the opaque cursor, never before_seq', async () => {
+    const { f, store } = await opened()
+    store.setScope('all')
+    store.setQuery('ab')
+    vi.advanceTimersByTime(DEBOUNCE_MS)
+    const first = f.last()
+    expect(first.kind).toBe('searchAll')
+    first.d.resolve({
+      hits: [hit(5, 'demo'), hit(1, 'recipes')],
+      has_more: true,
+      next_cursor: 'c1',
+    } as never)
+    await flush()
+    const lm = store.loadMoreHits()
+    const second = f.last()
+    expect(second.kind).toBe('searchAll')
+    expect(second.params).toEqual({ q: 'ab', limit: 20, cursor: 'c1' })
+    expect(second.params.before_seq).toBeUndefined()
+    void store.loadMoreHits() // guarded while loading
+    expect(f.of('searchAll').length).toBe(2)
+    second.d.resolve({ hits: [hit(3, 'side-notes')], has_more: false, next_cursor: null } as never)
+    await lm
+    expect(store.getState().searchAll.hits.map((h) => h.seq)).toEqual([5, 1, 3])
+    expect(store.getState().searchAll.hasMore).toBe(false)
+    expect(f.of('search').length).toBe(0) // the per-conversation endpoint was never touched
+  })
+
+  it('a global search response that arrives after a scope switch is dropped', async () => {
+    const { f, store } = await opened()
+    store.setScope('all')
+    store.setQuery('ab')
+    vi.advanceTimersByTime(DEBOUNCE_MS)
+    const globalCall = f.last('searchAll')
+    store.setScope('conversation') // bumps both generations
+    const convCall = f.last('search') // re-run on the per-conversation endpoint
+    expect(convCall.params).toEqual({ q: 'ab', limit: 20 })
+    convCall.d.resolve({ hits: [hit(11)], has_more: false, next_before_seq: null } as never)
+    await flush()
+    globalCall.d.resolve({
+      hits: [hit(99, 'demo'), hit(98, 'recipes')],
+      has_more: true,
+      next_cursor: 'zz',
+    } as never)
+    await flush()
+    const s = store.getState()
+    expect(s.searchAll.hits).toEqual([]) // stale global answer dropped on the floor
+    expect(s.searchAll.cursor).toBeNull()
+    expect(s.search.hits.map((h) => h.seq)).toEqual([11])
+  })
+
+  it('a per-conversation search response that arrives after a scope switch is dropped', async () => {
+    const { f, store } = await opened()
+    store.setQuery('ab')
+    vi.advanceTimersByTime(DEBOUNCE_MS)
+    const convCall = f.last('search')
+    store.setScope('all')
+    const globalCall = f.last('searchAll')
+    convCall.d.resolve({ hits: [hit(7)], has_more: true, next_before_seq: 7 } as never)
+    await flush()
+    expect(store.getState().search.hits).toEqual([])
+    globalCall.d.resolve({ hits: [hit(7, 'demo')], has_more: false, next_cursor: null } as never)
+    await flush()
+    expect(store.getState().searchAll.hits.map((h) => h.conversation_id)).toEqual(['demo'])
+  })
+
+  it('jumpTo another conversation: switches cid, bumps gen, drops the per-conversation day list', async () => {
+    const { f, store } = await opened()
+    const d = store.loadDays()
+    const daysCall = f.last('days')
+    expect(daysCall.cid).toBe('a')
+    daysCall.d.resolve([{ day: '2026-07-15', count: 8, first_seq: 1 }] as never)
+    await d
+    expect(store.getState().days.list.length).toBe(1)
+    const genBefore = store.getState().gen
+
+    const j = store.jumpTo('b', 3, 'center')
+    const s1 = store.getState()
+    expect(s1.cid).toBe('b')
+    expect(s1.gen).toBe(genBefore + 1) // one bump covers switch + jump
+    expect(s1.days.list).toEqual([]) // the calendar belonged to 'a' (rule 3)
+    expect(s1.messages).toEqual([]) // no rows from 'a' under 'b'
+    const ctx = f.last('context')
+    expect(ctx.cid).toBe('b')
+    expect(ctx.params).toEqual({ anchor_seq: 3, before: PAGE / 2, after: PAGE / 2 })
+    await f.answer(ctx)
+    await j
+    expect(store.getState().pendingAnchor?.gen).toBe(genBefore + 1)
+    expect(store.getState().pendingAnchor?.mode).toBe('center')
+  })
+
+  it('an in-flight /conversations/A/days answer never paints dots over conversation B', async () => {
+    const { f, store } = await opened()
+    const d = store.loadDays()
+    const callA = f.last('days')
+    const j = store.jumpTo('b', 3, 'top') // conversation switch bumps days.gen
+    await f.answer(f.last('context'))
+    await j
+    callA.d.resolve([{ day: '2026-07-15', count: 8, first_seq: 1 }] as never)
+    await d
+    expect(store.getState().days.list).toEqual([])
+    expect(store.getState().days.loading).toBe(false)
+  })
+
+  it('the global hit list survives a jump into another conversation', async () => {
+    const { f, store } = await opened()
+    store.setScope('all')
+    store.setQuery('lighthouse')
+    vi.advanceTimersByTime(DEBOUNCE_MS)
+    f.last('searchAll').d.resolve({
+      hits: [hit(382, 'demo', 'lighthouse'), hit(1, 'trip-planning', 'lighthouse')],
+      has_more: true,
+      next_cursor: 'c9',
+    } as never)
+    await flush()
+    const before = store.getState().searchAll.hits
+
+    // tap the second hit — conversation_id read at tap time (rule 4)
+    const target = before[1]
+    const j = store.jumpTo(target.conversation_id, target.seq, 'center')
+    await f.answer(f.last('context'))
+    await j
+    const s = store.getState()
+    expect(s.cid).toBe('trip-planning')
+    expect(s.searchAll.hits).toBe(before) // same array: never cleared, never merged into the stream
+    expect(s.searchAll.cursor).toBe('c9')
+    expect(s.searchAll.hasMore).toBe(true)
+  })
+
+  it('the global calendar is loaded from /days and is not dropped by a conversation switch', async () => {
+    const { f, store } = await opened()
+    store.setScope('all')
+    const d = store.loadDays()
+    const call = f.last()
+    expect(call.kind).toBe('daysAll') // no cid in the request
+    const payload: GlobalDay[] = [
+      {
+        day: '2026-08-10',
+        count: 14,
+        conversations: [
+          { conversation_id: 'demo', count: 10, first_seq: 590 },
+          { conversation_id: 'trip-planning', count: 4, first_seq: 1 },
+        ],
+      },
+    ]
+    call.d.resolve(payload as never)
+    await d
+    expect(store.getState().daysAll.list).toEqual(payload)
+
+    // tapping a conversation inside a day = jumpTo(cid, first_seq, 'top')
+    const c = payload[0].conversations[1]
+    const j = store.jumpTo(c.conversation_id, c.first_seq, 'top')
+    expect(f.last('context').params).toEqual({ anchor_seq: 1, before: 0, after: PAGE })
+    await f.answer(f.last('context'))
+    await j
+    expect(store.getState().cid).toBe('trip-planning')
+    expect(store.getState().daysAll.list).toEqual(payload) // conversation-independent, kept
+  })
+
+  it('a stale /days (global) response is dropped after a scope switch back and forth', async () => {
+    const { f, store } = await opened()
+    store.setScope('all')
+    const d1 = store.loadDays()
+    const call1 = f.last('daysAll')
+    const d2 = store.loadDays() // e.g. the calendar was reopened
+    const call2 = f.last('daysAll')
+    call2.d.resolve([{ day: '2026-08-15', count: 10, conversations: [] }] as never)
+    await d2
+    call1.d.resolve([{ day: '2026-01-01', count: 1, conversations: [] }] as never)
+    await d1
+    expect(store.getState().daysAll.list.map((x) => x.day)).toEqual(['2026-08-15'])
+    expect(store.getState().daysAll.loading).toBe(false)
   })
 })
 

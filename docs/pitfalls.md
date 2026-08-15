@@ -134,6 +134,7 @@ new response arrives.
 ### 18. The hit list outlives the stream it launched
 After jumping to a hit the user usually tries the next one, so the results stay on screen —
 possibly listing several conversations. Two consequences: hits must never be merged into
-the stream's message list, and the `conversation_id` of a hit must be read when it is
-tapped, not captured when the list was rendered (it may have been rendered while a
-different conversation was open).
+the stream's message list, and a jump must use **`hit.conversation_id`** — the hit's own
+field — never "whatever conversation is open right now". (Capturing the hit object itself
+in a row callback is fine; its `conversation_id` is immutable. What is not fine is reading
+the ambient `cid` at tap time.)

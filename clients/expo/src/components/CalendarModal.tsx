@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import type { Scope } from '../historyStore';
 import { colors, radius } from '../theme';
-import type { DayInfo } from '../types';
+import type { DayConversation, DayInfo, GlobalDayInfo } from '../types';
 
 const MONTHS = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -11,10 +12,19 @@ const WEEKDAYS = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 
 interface Props {
   visible: boolean;
+  scope: Scope;
+  /** scope === 'conversation' */
   days: DayInfo[];
+  /** scope === 'all' */
+  globalDays: GlobalDayInfo[];
   loading: boolean;
   onClose: () => void;
+  /** conversation scope: jumpTo(cid, day.first_seq, 'top') */
   onPickDay: (day: DayInfo) => void;
+  /** global scope: jumpTo(c.conversation_id, c.first_seq, 'top') */
+  onPickConversationDay: (day: GlobalDayInfo, conv: DayConversation) => void;
+  /** The "This chat / All chats" segmented control, rendered in the header. */
+  scopeSwitch?: React.ReactNode;
 }
 
 interface YM {
@@ -39,26 +49,52 @@ function todayYM(): YM {
 
 /**
  * Month grid built purely from the `YYYY-MM-DD` strings the server produced (pitfalls #5):
- * no client-side day arithmetic on created_at. Marked days are the ones in GET /days;
- * tapping one hands its `first_seq` back for `jumpTo(first_seq, 'top')`.
+ * no client-side day arithmetic on created_at. Marked days are the ones in GET /days.
+ *
+ * Two shapes, one grid (docs §8):
+ *  * "This chat" — tapping a day hands back its `first_seq` for jumpTo(cid, first_seq, 'top');
+ *  * "All chats" — tapping a day opens the list of conversations active that day, each with
+ *    its own `first_seq`; tapping one is jumpTo(conversation_id, first_seq, 'top').
  */
-export function CalendarModal({ visible, days, loading, onClose, onPickDay }: Props) {
-  const byDay = useMemo(() => {
-    const m = new Map<string, DayInfo>();
-    for (const d of days) m.set(d.day, d);
+export function CalendarModal({
+  visible,
+  scope,
+  days,
+  globalDays,
+  loading,
+  onClose,
+  onPickDay,
+  onPickConversationDay,
+  scopeSwitch,
+}: Props) {
+  const global = scope === 'all';
+  // One index for both shapes: day string -> { count, per-conversation payload }
+  const marked = useMemo(() => {
+    const m = new Map<string, { count: number; day: DayInfo | null; gday: GlobalDayInfo | null }>();
+    if (global) for (const d of globalDays) m.set(d.day, { count: d.count, day: null, gday: d });
+    else for (const d of days) m.set(d.day, { count: d.count, day: d, gday: null });
     return m;
-  }, [days]);
+  }, [global, days, globalDays]);
+  const dayKeys = useMemo(() => [...marked.keys()].sort(), [marked]);
 
   const [ym, setYm] = useState<YM | null>(null);
+  const [openDay, setOpenDay] = useState<GlobalDayInfo | null>(null);
+
   // Default to the month of the most recent day with messages, once known.
   useEffect(() => {
     if (!visible) return;
-    if (days.length) setYm((cur) => cur ?? ymOf(days[days.length - 1].day));
+    if (dayKeys.length) setYm((cur) => cur ?? ymOf(dayKeys[dayKeys.length - 1]));
     else setYm((cur) => cur ?? todayYM());
-  }, [visible, days]);
+  }, [visible, dayKeys]);
   useEffect(() => {
-    if (!visible) setYm(null); // re-derive next time it opens
+    if (!visible) {
+      setYm(null); // re-derive next time it opens
+      setOpenDay(null);
+    }
   }, [visible]);
+  useEffect(() => {
+    setOpenDay(null); // the day list belongs to a scope
+  }, [scope]);
 
   const cur = ym ?? todayYM();
   const firstWeekday = new Date(Date.UTC(cur.y, cur.m - 1, 1)).getUTCDay();
@@ -68,14 +104,15 @@ export function CalendarModal({ visible, days, loading, onClose, onPickDay }: Pr
   for (let d = 1; d <= daysInMonth; d++) cells.push(d);
   while (cells.length % 7 !== 0) cells.push(null);
 
-  const monthHasAny = days.some((d) => d.day.startsWith(`${cur.y}-${pad2(cur.m)}`));
-  const first = days[0]?.day;
-  const last = days[days.length - 1]?.day;
+  const monthHasAny = dayKeys.some((d) => d.startsWith(`${cur.y}-${pad2(cur.m)}`));
+  const first = dayKeys[0];
+  const last = dayKeys[dayKeys.length - 1];
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <Pressable style={styles.backdrop} onPress={onClose} testID="calendar-backdrop">
         <Pressable style={styles.card} onPress={() => {}} testID="calendar">
+          {scopeSwitch}
           <View style={styles.header}>
             <Pressable onPress={() => setYm(shiftMonth(cur, -1))} hitSlop={10} testID="cal-prev">
               <Text style={styles.nav}>‹</Text>
@@ -98,16 +135,27 @@ export function CalendarModal({ visible, days, loading, onClose, onPickDay }: Pr
             {cells.map((d, i) => {
               if (d == null) return <View key={`e${i}`} style={styles.cell} />;
               const key = `${cur.y}-${pad2(cur.m)}-${pad2(d)}`;
-              const info = byDay.get(key);
+              const info = marked.get(key);
+              const selected = openDay?.day === key;
               return (
                 <Pressable
                   key={key}
                   style={styles.cell}
                   disabled={!info}
-                  onPress={() => info && onPickDay(info)}
+                  onPress={() => {
+                    if (!info) return;
+                    if (info.gday) setOpenDay(info.gday);
+                    else if (info.day) onPickDay(info.day);
+                  }}
                   testID={`cal-day-${key}`}
                 >
-                  <View style={[styles.dayCircle, info && styles.dayCircleMarked]}>
+                  <View
+                    style={[
+                      styles.dayCircle,
+                      info && styles.dayCircleMarked,
+                      selected && styles.dayCircleSelected,
+                    ]}
+                  >
                     <Text style={[styles.dayNum, info ? styles.dayNumMarked : styles.dayNumMuted]}>
                       {d}
                     </Text>
@@ -117,14 +165,43 @@ export function CalendarModal({ visible, days, loading, onClose, onPickDay }: Pr
               );
             })}
           </View>
+
+          {global && openDay && (
+            <View style={styles.dayPanel} testID="cal-day-conversations">
+              <Text style={styles.dayPanelTitle}>{openDay.day} · {openDay.count} messages</Text>
+              <ScrollView style={styles.dayPanelList}>
+                {openDay.conversations.map((c) => (
+                  <Pressable
+                    key={c.conversation_id}
+                    onPress={() => onPickConversationDay(openDay, c)}
+                    style={({ pressed }) => [styles.convRow, pressed && styles.convRowPressed]}
+                    testID={`cal-conv-${openDay.day}-${c.conversation_id}`}
+                  >
+                    <Text style={styles.convName} numberOfLines={1}>
+                      {c.conversation_id}
+                    </Text>
+                    <Text style={styles.convMeta}>
+                      {c.count} · #{c.first_seq}
+                    </Text>
+                  </Pressable>
+                ))}
+              </ScrollView>
+            </View>
+          )}
+
           <View style={styles.footer}>
             {loading ? (
               <ActivityIndicator size="small" color={colors.muted} />
-            ) : days.length === 0 ? (
+            ) : dayKeys.length === 0 ? (
               <Text style={styles.footText}>No days with messages</Text>
             ) : (
               <Text style={styles.footText}>
-                {monthHasAny ? 'Tap a marked day' : 'No messages this month'} · {first} → {last}
+                {monthHasAny
+                  ? global
+                    ? 'Tap a day, then a conversation'
+                    : 'Tap a marked day'
+                  : 'No messages this month'}{' '}
+                · {first} → {last}
               </Text>
             )}
           </View>
@@ -146,6 +223,7 @@ const styles = StyleSheet.create({
   },
   card: {
     width: CELL * 7 + 24,
+    maxHeight: '90%',
     backgroundColor: colors.surface,
     borderRadius: radius + 4,
     padding: 12,
@@ -172,10 +250,31 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   dayCircleMarked: { backgroundColor: colors.accentSoft },
+  dayCircleSelected: { borderWidth: 1, borderColor: colors.accent },
   dayNum: { fontSize: 14 },
   dayNumMarked: { color: colors.accent, fontWeight: '600' },
   dayNumMuted: { color: colors.faint },
   count: { fontSize: 9, color: colors.muted, height: 12 },
+  dayPanel: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border,
+    paddingTop: 6,
+    gap: 2,
+  },
+  dayPanelTitle: { fontSize: 12, color: colors.muted, paddingHorizontal: 8 },
+  dayPanelList: { maxHeight: 150, flexGrow: 0 },
+  convRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 8,
+    borderRadius: radius - 4,
+  },
+  convRowPressed: { backgroundColor: colors.accentSoft },
+  convName: { fontSize: 14, color: colors.text, flexShrink: 1 },
+  convMeta: { fontSize: 11, color: colors.muted },
   footer: { alignItems: 'center', paddingTop: 4, minHeight: 20 },
   footText: { color: colors.muted, fontSize: 12 },
 });
