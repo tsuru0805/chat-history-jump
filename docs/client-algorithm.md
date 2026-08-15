@@ -1,0 +1,201 @@
+# Client algorithm (platform-neutral)
+
+Everything a history page does is one state machine over the three endpoints. This
+document is written so you can port it to a stack we don't ship a client for (SwiftUI on
+macOS, Flutter, Compose, a TUI…). The three reference clients in `clients/` are this
+document, typed out.
+
+## 1. State
+
+```
+cid              conversation id
+gen              integer, "generation" of the stream (see §3)
+messages         list sorted by seq ascending, unique by seq
+hasMoreBefore    bool
+hasMoreAfter     bool
+loadingOlder     bool   (re-entrancy guard)
+loadingNewer     bool
+pendingAnchor    { seq, gen, mode } | null   -- row to land on once layout settles
+                                             -- mode: 'center' (search hit) | 'top' (day) | 'bottom' (open)
+search           { query, hits, hasMore, cursor, gen, loading }
+days             { list, gen, loading }
+tz, dayStartHour from GET /health (for day headers, §7)
+```
+
+Constants used by the reference clients: `PAGE = 40`, `DEBOUNCE_MS = 300`,
+`QUIET_MS = 160`.
+
+## 2. Operations
+
+### open(cid)
+```
+gen += 1; g = gen
+messages = []; flags = false; pendingAnchor = null
+resp = GET context?before=PAGE&after=0            -- anchor omitted = newest
+if g != gen: return                               -- user already moved on
+messages = resp.messages
+hasMoreBefore = resp.has_more_before; hasMoreAfter = resp.has_more_after
+pendingAnchor = { seq: resp.anchor_seq, gen: g, mode: 'bottom' }
+```
+
+### jumpTo(seq, mode)      -- from a search hit ('center') or a calendar day ('top')
+```
+gen += 1; g = gen
+cancel any settle timer (§4)
+if mode == 'top':    before = 0,      after = PAGE
+else:                before = PAGE/2, after = PAGE/2
+resp = GET context?anchor_seq=seq&before=before&after=after
+if g != gen: return
+messages = resp.messages                          -- REPLACE, don't merge (§5)
+hasMoreBefore/After = resp.has_more_before/after
+pendingAnchor = { seq: resp.anchor_seq, gen: g, mode }   -- server may have snapped
+flash(resp.anchor_seq)                            -- optional highlight
+```
+
+### loadOlder()            -- user scrolled near the top
+```
+if loadingOlder or not hasMoreBefore: return
+loadingOlder = true
+pendingAnchor = null                              -- paging yields the anchor (§4)
+g = gen
+oldest = messages[0].seq
+resp = GET context?anchor_seq=oldest&before=PAGE&after=0
+if g == gen:
+    incoming = resp.messages minus any seq already present   -- the anchor row comes back; drop it
+    messages = incoming ++ messages                          -- both sorted, so concat is enough
+    hasMoreBefore = resp.has_more_before
+    keepViewport()                                           -- platform-specific, §6
+loadingOlder = false                              -- even if g != gen
+```
+
+### loadNewer()            -- symmetric, `after=PAGE`, `hasMoreAfter`, append.
+
+### search.setQuery(q)
+```
+search.gen += 1; sg = search.gen
+cancel debounce timer
+if q.trim() == "": search.hits = []; search.hasMore = false; return
+after DEBOUNCE_MS:
+    search.loading = true
+    resp = GET search?q=q&limit=20
+    if sg != search.gen: return                   -- query changed while in flight
+    search.hits = resp.hits; search.hasMore = resp.has_more; search.cursor = resp.next_before_seq
+    search.loading = false
+```
+
+### search.loadMore()
+```
+if search.loading or not search.hasMore: return
+sg = search.gen; search.loading = true
+resp = GET search?q=..&limit=20&before_seq=search.cursor
+if sg == search.gen: append hits; update hasMore/cursor
+search.loading = false
+```
+
+### days.load()            -- when the calendar opens
+```
+days.gen += 1; dg = days.gen
+resp = GET days
+if dg == days.gen: days.list = resp.days
+```
+Tapping a day → `jumpTo(day.first_seq, 'top')`.
+
+## 3. Generations: the one rule that makes everything else safe
+
+Every request captures the generation it was issued under and **checks it on arrival**.
+`open`, `jumpTo` and a conversation switch bump `gen`; a query change bumps `search.gen`;
+a conversation switch bumps `days.gen` too. Anything that arrives with a stale generation
+is dropped on the floor — no merging "just in case".
+
+Why not compare lengths, ids, or "is this still the same anchor": all of those have false
+positives (switching conversation often yields a page of exactly PAGE rows again; the same
+anchor can be jumped to twice). A counter has none.
+
+## 4. Landing on the anchor: settle by quiet period, not by count
+
+After `open`/`jumpTo` sets `pendingAnchor`, the list has new content but the rows are not
+all laid out yet — virtualized lists mount in batches, web reflows for fonts and images,
+SwiftUI lazy stacks size on demand. Scrolling to the anchor *once* lands on "wherever the
+mounted tail was at that instant" (this exact bug shipped in our production app: search
+worked, the jump landed a few rows off).
+
+```
+onLayoutChanged():                                -- content size / row layout changed
+    if pendingAnchor == null or pendingAnchor.gen != gen: return
+    scrollTo(pendingAnchor.seq, pendingAnchor.mode)   -- idempotent; do it every time
+    restart settle timer (QUIET_MS)
+
+settle timer fires:
+    if pendingAnchor and pendingAnchor.gen == gen:
+        scrollTo(pendingAnchor.seq, pendingAnchor.mode)   -- final correction
+        pendingAnchor = null
+```
+
+Rules that came from bugs, in order of discovery:
+
+1. **Identity is the generation**, never "N callbacks happened" or "list length reached X".
+2. **Termination is a quiet period** (no layout change for QUIET_MS), never "one more
+   callback" — a small page lays out in one or two callbacks and the "one more" never comes,
+   leaving the anchor pending forever (and yanking the user later).
+3. **Paging releases the anchor at the entry of `loadOlder`/`loadNewer`**, not when their
+   response arrives — an already-scheduled scroll would otherwise fire against the merged
+   list and land on the wrong side, sometimes triggering the next page (a scroll loop).
+4. **The settle timer belongs to a generation** and `jumpTo` cancels the previous timer —
+   otherwise a stale timer from jump A fires during jump B and clears B's anchor.
+
+`scrollTo(seq, mode)` is the only platform-specific call: `'center'` puts the row
+mid-viewport, `'top'` at the top, `'bottom'` scrolls to the end.
+
+## 5. Replace on jump, merge on page
+
+`jumpTo` replaces the list instead of merging the new window into the old one. Merging is
+tempting ("keep what we have") but it produces a list with a hole in the middle when the two
+windows don't touch — the user pages into the hole and the two ends never meet without a
+range-set data structure. Replace, and let paging refill. Paging *does* merge, but only at
+the ends and only with rows adjacent to what's loaded, so a plain sorted concat + dedupe
+by seq is correct.
+
+## 6. Keeping the viewport when prepending
+
+Prepending older rows must not move what the user is looking at. Platform notes:
+
+* **React Native `FlatList`**: either render `inverted` (then "older" is an append and the
+  platform keeps position for free) or use `maintainVisibleContentPosition={{minIndexForVisible: 0}}`.
+  Row `key` must be the message id/seq, never the index. `scrollToIndex` needs
+  `onScrollToIndexFailed` because unmounted rows have no layout yet — retry after the
+  list reports the row measured. Do **not** use `getItemLayout` for variable-height rows.
+* **Web**: read `scrollHeight` before prepend, after the DOM update set
+  `scrollTop += (newScrollHeight - oldScrollHeight)`. Set `overflow-anchor: none` on the
+  container so the browser's own anchoring doesn't fight you. Use a `ResizeObserver` on
+  the content element as `onLayoutChanged`; `element.scrollIntoView({block})` as `scrollTo`.
+* **SwiftUI**: `ScrollViewReader` + `LazyVStack` with stable `id`s; call
+  `proxy.scrollTo(id, anchor:)` from `onChange` of the message array *and* from the settle
+  timer; on iOS 17+ `scrollPosition(id:)` / `defaultScrollAnchor` help, on older versions
+  re-anchor manually to the previously-first visible id after prepending.
+
+## 7. Day headers in the stream
+
+The stream shows a date divider when the local day changes between two consecutive rows.
+Derive the day the same way the server does — with `tz` and `dayStartHour` from
+`GET /health` — so the divider the user sees and the calendar day they tapped agree:
+
+```
+dayKey(created_at) = date( (created_at - dayStartHour*3600) in tz )
+```
+
+Only the *label* is derived client-side; which days exist and where they start
+(`first_seq`) always comes from `GET days`.
+
+## 8. What the reference clients verify
+
+Each shipped client is checked against the demo database with the same script:
+
+1. open → lands at the bottom, newest row visible;
+2. search `lighthouse 🌊` → hit list shows three-run snippets with the emoji intact,
+   tap the second hit → stream jumps, that row is centered and highlighted;
+3. scroll up past the archive boundary → older rows keep coming, no duplicate rows,
+   viewport does not jump;
+4. open calendar → days with messages are marked; tap a day → stream shows that day's
+   first message at the top;
+5. type a new query while a request is in flight → no stale results flash;
+6. switch conversation → old anchor never yanks the new stream.
