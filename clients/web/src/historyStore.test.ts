@@ -563,39 +563,72 @@ describe('HistoryStore §8 (more than one conversation)', () => {
     return { f, p, store }
   }
 
-  it('scope switch: the box being shown is reset and re-run on its own endpoint; the two never share a cursor', async () => {
+  it('scope switch is display-only (§8 rule 2): no refetch, no clearing, no generation bump', async () => {
     const { f, store } = await opened()
     store.setQuery('ab')
     vi.advanceTimersByTime(DEBOUNCE_MS)
     f.last('search').d.resolve({ hits: [hit(9)], has_more: true, next_before_seq: 9 } as never)
     await flush()
-    expect(store.getState().search.hits.length).toBe(1)
-    expect(store.getState().search.beforeSeq).toBe(9) // int cursor lives in search.conv
+    const before = store.getState()
+    expect(before.search.beforeSeq).toBe(9) // int cursor lives in search.conv
+    const calls = f.calls.length
 
     store.setScope('all')
     const s = store.getState()
     expect(s.scope).toBe('all')
-    expect(s.searchAll.hits).toEqual([]) // the newly shown box starts clean…
-    expect(s.searchAll.cursor).toBeNull() // …with its own (string) cursor field
-    expect(s.searchAll.query).toBe('ab') // the typed text carries over
-    expect(s.search.beforeSeq).toBe(9) // the other box is independent, not copied/cleared
-    // re-run immediately on the *global* endpoint, no debounce (nothing was typed)
-    const call = f.last()
-    expect(call.kind).toBe('searchAll')
-    expect(call.params).toEqual({ q: 'ab', limit: 20 })
-    expect(call.params.before_seq).toBeUndefined() // never a seq on the global endpoint
-    call.d.resolve({
-      hits: [hit(1, 'trip-planning'), hit(382, 'demo')],
-      has_more: true,
-      next_cursor: '1786435200.0:660',
-    } as never)
+    expect(f.calls.length).toBe(calls) // the box being entered is NOT refetched
+    expect(s.search).toBe(before.search) // the box being left is not cleared (same object)
+    expect(s.searchAll).toBe(before.searchAll) // nor is the one being entered
+    expect(s.search.gen).toBe(before.search.gen) // no generation bump either way — bumping the
+    expect(s.searchAll.gen).toBe(before.searchAll.gen) // leaving box would strand its `loading`
+    expect(s.searchAll.query).toBe('') // the query text is not copied across
+    expect(s.search.beforeSeq).toBe(9) // and the int cursor stays in its own box
+
+    store.setScope('conversation') // switching back shows the hits exactly as they were left
+    expect(f.calls.length).toBe(calls)
+    expect(store.getState().search.hits.map((h) => h.seq)).toEqual([9])
+    expect(store.getState().search.query).toBe('ab')
+  })
+
+  it('a request in the box being left keeps owning its loading flag across a scope switch (rule 5)', async () => {
+    const { f, store } = await opened()
+    store.setQuery('ab')
+    vi.advanceTimersByTime(DEBOUNCE_MS)
+    const convCall = f.last('search')
+    expect(store.getState().search.loading).toBe(true)
+    store.setScope('all') // the user is looking at the other box now
+    expect(store.getState().search.loading).toBe(true) // still this request's own flag
+    convCall.d.resolve({ hits: [hit(7)], has_more: false, next_before_seq: null } as never)
     await flush()
-    expect(store.getState().searchAll.hits.map((h) => h.conversation_id)).toEqual([
-      'trip-planning',
-      'demo',
-    ])
-    expect(store.getState().searchAll.cursor).toBe('1786435200.0:660')
-    expect(store.getState().search.hits.map((h) => h.seq)).toEqual([9]) // untouched
+    const s = store.getState()
+    expect(s.search.loading).toBe(false) // cleared by its owner — never stranded at true
+    expect(s.search.hits.map((h) => h.seq)).toEqual([7]) // waiting for the switch back
+    expect(s.searchAll.hits).toEqual([]) // and it can never reach the other box
+  })
+
+  it('setQuery mutates only the box the scope names — including its own debounce timer', async () => {
+    const { f, store } = await opened()
+    store.setQuery('ab') // conversation box
+    const convBefore = store.getState().search
+    const allBefore = store.getState().searchAll
+    expect(convBefore.query).toBe('ab')
+
+    store.setScope('all')
+    store.setQuery('cake') // global box only
+    const s = store.getState()
+    expect(s.searchAll.query).toBe('cake')
+    expect(s.searchAll.gen).toBe(allBefore.gen + 1)
+    expect(s.search.query).toBe('ab') // the other box keeps its own query…
+    expect(s.search.gen).toBe(convBefore.gen) // …and its generation: it was not touched
+    expect(s.search.loading).toBe(convBefore.loading)
+
+    // the conversation box's debounce timer is its own — typing in the other box did not
+    // cancel it, so both fire, each on its own endpoint with its own query
+    vi.advanceTimersByTime(DEBOUNCE_MS)
+    expect(f.of('search').length).toBe(1)
+    expect(f.of('search')[0].params).toEqual({ q: 'ab', limit: 20 })
+    expect(f.of('searchAll').length).toBe(1)
+    expect(f.of('searchAll')[0].params).toEqual({ q: 'cake', limit: 20 })
   })
 
   it('the cursor type follows the scope: global paging sends the opaque cursor, never before_seq', async () => {
@@ -635,30 +668,25 @@ describe('HistoryStore §8 (more than one conversation)', () => {
     expect(f.of('search').length).toBe(0) // the per-conversation endpoint was never touched
   })
 
-  it('a global response that arrives after the user switched scope away and back is dropped', async () => {
+  it('a global answer landing while the other box is shown is not stale — it waits in its box', async () => {
     const { f, store } = await opened()
     store.setScope('all')
     store.setQuery('ab')
     vi.advanceTimersByTime(DEBOUNCE_MS)
-    const stale = f.last('searchAll')
-    store.setScope('conversation') // shows the other box; global request is now orphaned
-    const convCall = f.last('search') // re-run on the per-conversation endpoint
-    expect(convCall.params).toEqual({ q: 'ab', limit: 20 })
-    convCall.d.resolve({ hits: [hit(11)], has_more: false, next_before_seq: null } as never)
+    const globalCall = f.last('searchAll')
+    store.setScope('conversation') // shows the other box; nothing is refetched or cancelled
+    const n = f.calls.length
+    store.setScope('all') // …and back: still nothing refetched
+    expect(f.calls.length).toBe(n)
+    globalCall.d.resolve({ hits: [hit(99, 'demo')], has_more: true, next_cursor: 'zz' } as never)
     await flush()
-    store.setScope('all') // bumps search.all.gen and re-issues
-    const live = f.last('searchAll')
-    expect(live).not.toBe(stale)
-    stale.d.resolve({ hits: [hit(99, 'demo')], has_more: true, next_cursor: 'zz' } as never)
-    await flush()
-    expect(store.getState().searchAll.hits).toEqual([]) // stale answer dropped on the floor
-    expect(store.getState().searchAll.cursor).toBeNull()
-    expect(store.getState().searchAll.loading).toBe(true) // §8 rule 5: still the live request's
-    live.d.resolve({ hits: [hit(42, 'recipes')], has_more: false, next_cursor: null } as never)
-    await flush()
-    expect(store.getState().searchAll.hits.map((h) => h.seq)).toEqual([42])
-    expect(store.getState().searchAll.loading).toBe(false)
-    expect(store.getState().search.hits.map((h) => h.seq)).toEqual([11]) // its own box, untouched
+    const s = store.getState()
+    // "stale" is per box, never across boxes: the answer lands in the box that asked for it
+    expect(s.searchAll.hits.map((h) => h.seq)).toEqual([99])
+    expect(s.searchAll.cursor).toBe('zz')
+    expect(s.searchAll.loading).toBe(false) // cleared by its owner
+    expect(s.search.hits).toEqual([]) // the per-conversation box was never touched
+    expect(s.search.query).toBe('') // …and never received the global box's query
   })
 
   it('a per-conversation answer that lands while "all chats" is shown goes to its own box only', async () => {
@@ -667,6 +695,8 @@ describe('HistoryStore §8 (more than one conversation)', () => {
     vi.advanceTimersByTime(DEBOUNCE_MS)
     const convCall = f.last('search')
     store.setScope('all')
+    store.setQuery('cake') // the global box has its own query
+    vi.advanceTimersByTime(DEBOUNCE_MS)
     const globalCall = f.last('searchAll')
     convCall.d.resolve({ hits: [hit(7)], has_more: true, next_before_seq: 7 } as never)
     await flush()
@@ -676,6 +706,7 @@ describe('HistoryStore §8 (more than one conversation)', () => {
     globalCall.d.resolve({ hits: [hit(7, 'demo')], has_more: false, next_cursor: null } as never)
     await flush()
     expect(store.getState().searchAll.hits.map((h) => h.conversation_id)).toEqual(['demo'])
+    expect(store.getState().search.hits.map((h) => h.seq)).toEqual([7]) // each in its own box
   })
 
   it('jumpTo another conversation: switches cid, bumps gen, drops only days.conv (hit lists stay)', async () => {
@@ -722,6 +753,71 @@ describe('HistoryStore §8 (more than one conversation)', () => {
     await d
     expect(store.getState().days.list).toEqual([])
     expect(store.getState().days.loading).toBe(false)
+  })
+
+  it('§8 rule 4 / #23: the surviving hit list refuses to page against another conversation', async () => {
+    const { f, store } = await opened()
+    store.setQuery('ab')
+    vi.advanceTimersByTime(DEBOUNCE_MS)
+    f.last('search').d.resolve({
+      hits: [hit(9), hit(7)],
+      has_more: true,
+      next_before_seq: 7,
+    } as never)
+    await flush()
+    expect(store.getState().search.cid).toBe('a') // tagged with the conversation it came from
+
+    // the user taps a hit that lives elsewhere (or a global-calendar entry): the list survives
+    const j = store.jumpTo('b', 3, 'center')
+    await f.answer(f.last('context'))
+    await j
+    const s = store.getState()
+    expect(s.cid).toBe('b')
+    expect(s.search.hits.length).toBe(2) // still displayed (rule 4)…
+    expect(s.search.cid).toBe('a') // …but its beforeSeq is one of a's seqs
+    expect(s.search.hasMore).toBe(true)
+    const n = f.calls.length
+    void store.loadMoreHits() // would page a's before_seq against b — blocked
+    expect(f.calls.length).toBe(n)
+
+    // re-running the query is the way out: it re-tags the box, and paging works again
+    store.rerunSearch()
+    const call = f.last('search')
+    expect(call.cid).toBe('b')
+    expect(call.params).toEqual({ q: 'ab', limit: 20 }) // no cursor from the old conversation
+    call.d.resolve({ hits: [hit(4, 'b')], has_more: true, next_before_seq: 4 } as never)
+    await flush()
+    expect(store.getState().search.cid).toBe('b')
+    const lm = store.loadMoreHits()
+    expect(f.last('search').params).toEqual({ q: 'ab', limit: 20, before_seq: 4 })
+    f.last('search').d.resolve({
+      hits: [hit(2, 'b')],
+      has_more: false,
+      next_before_seq: null,
+    } as never)
+    await lm
+    expect(store.getState().search.hits.map((h) => h.seq)).toEqual([4, 2])
+  })
+
+  it('open() re-tags the per-conversation box, so its hits can never page the new conversation', async () => {
+    const { f, store } = await opened()
+    store.setQuery('ab')
+    vi.advanceTimersByTime(DEBOUNCE_MS)
+    f.last('search').d.resolve({ hits: [hit(9)], has_more: true, next_before_seq: 9 } as never)
+    await flush()
+    const o = store.open('b') // an explicit switch from the chat list: the box is re-run
+    expect(store.getState().search.hits).toEqual([]) // §2: A's hits were A's
+    expect(store.getState().search.cid).toBeNull() // and the tag goes with them
+    const n = f.calls.length
+    void store.loadMoreHits()
+    expect(f.calls.length).toBe(n) // nothing to page, and nothing to page it against
+    await f.answer(f.last('context'))
+    await o
+    const s = f.last('search')
+    expect(s.cid).toBe('b')
+    s.d.resolve({ hits: [hit(3, 'b')], has_more: false, next_before_seq: null } as never)
+    await flush()
+    expect(store.getState().search.cid).toBe('b')
   })
 
   it('the global hit list survives a jump into another conversation', async () => {
@@ -777,6 +873,64 @@ describe('HistoryStore §8 (more than one conversation)', () => {
     await j
     expect(store.getState().cid).toBe('trip-planning')
     expect(store.getState().daysAll.list).toEqual(payload) // conversation-independent, kept
+  })
+
+  it('days: a failed first load is the box\'s own error, not "no days" and not the stream\'s', async () => {
+    const { f, store } = await opened()
+    const rows = seqs(store)
+    const d = store.loadDays()
+    expect(store.getState().days.loading).toBe(true)
+    f.last('days').d.reject(new Error('boom'))
+    await d
+    const s = store.getState()
+    expect(s.days.error).toMatch(/^days: .*boom/) // the calendar can say what went wrong…
+    expect(s.days.loading).toBe(false) // …the owner cleared its own flag…
+    expect(s.days.list).toEqual([]) // …and an empty list alone never means "no days"
+    expect(s.error).toBeNull() // the stream banner is not the calendar's error (§2)
+    expect(seqs(store)).toEqual(rows) // and the stream itself is untouched
+  })
+
+  it('days: a failed reload keeps the days already loaded, and a success clears the error', async () => {
+    const { f, store } = await opened()
+    const d1 = store.loadDays()
+    f.last('days').d.resolve([{ day: '2026-07-15', count: 8, first_seq: 1 }] as never)
+    await d1
+
+    const d2 = store.loadDays() // e.g. the calendar was reopened
+    f.last('days').d.reject(new Error('offline'))
+    await d2
+    expect(store.getState().days.error).toMatch(/offline/)
+    expect(store.getState().days.list.map((x) => x.day)).toEqual(['2026-07-15']) // kept
+
+    const d3 = store.loadDays()
+    expect(store.getState().days.error).toBeNull() // the new request owns the box again
+    f.last('days').d.resolve([{ day: '2026-07-16', count: 2, first_seq: 5 }] as never)
+    await d3
+    const s = store.getState()
+    expect(s.days.error).toBeNull()
+    expect(s.days.list.map((x) => x.day)).toEqual(['2026-07-16'])
+  })
+
+  it('days.all: own error, and a stale failure never clears a live request\'s loading', async () => {
+    const { f, store } = await opened()
+    store.setScope('all')
+    const d1 = store.loadDays()
+    const call1 = f.last('daysAll')
+    const d2 = store.loadDays() // supersedes it; this one owns the flag now
+    const call2 = f.last('daysAll')
+    expect(store.getState().daysAll.loading).toBe(true)
+
+    call1.d.reject(new Error('dead request')) // the stale one fails…
+    await d1
+    expect(store.getState().daysAll.loading).toBe(true) // …and must not unlock the live one
+    expect(store.getState().daysAll.error).toBeNull() // nor paint an error over it
+
+    call2.d.reject(new Error('still offline'))
+    await d2
+    const s = store.getState()
+    expect(s.daysAll.loading).toBe(false) // only the owner clears it
+    expect(s.daysAll.error).toMatch(/still offline/)
+    expect(s.error).toBeNull() // per box, never the stream (§2)
   })
 
   it('a stale /days (global) response is dropped after a scope switch back and forth', async () => {

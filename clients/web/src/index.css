@@ -571,6 +571,18 @@ button {
   white-space: nowrap;
 }
 
+/* The calendar's own failure (§2 "When a request fails"): rendered in the box that failed,
+   never as "0 days with messages" and never in the stream banner. */
+.cal-error {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .cal-foot {
   margin-top: 6px;
   text-align: center;

@@ -50,6 +50,11 @@ export interface SearchState {
   hits: SearchHit[]
   hasMore: boolean
   beforeSeq: number | null
+  /** Which conversation these hits (and `beforeSeq`) came from; null until a search lands.
+   *  A jump keeps the list but may change `stream.cid`, and then this tag is what stops
+   *  `loadMoreHits()` from paging one conversation's cursor against another's messages
+   *  (§8 rule 4 / pitfall #23). Paging resumes once the query is re-run — `rerunSearch()`. */
+  cid: string | null
   gen: number
   loading: boolean
   error: string | null
@@ -67,19 +72,23 @@ export interface GlobalSearchState {
   error: string | null
 }
 
-/** days.conv — tied to a `cid` (§8 rule 3). */
+/** days.conv — tied to a `cid` (§8 rule 3). `error` is the box's own (§2 "When a request
+ *  fails", consequence 3): a failed calendar load must not read as "no days" and must not
+ *  blank the stream. */
 export interface DaysState {
   list: Day[]
   cid: string | null
   gen: number
   loading: boolean
+  error: string | null
 }
 
-/** days.all — conversation-independent; survives a conversation switch. */
+/** days.all — conversation-independent; survives a conversation switch. Own `error` too. */
 export interface GlobalDaysState {
   list: GlobalDay[]
   gen: number
   loading: boolean
+  error: string | null
 }
 
 export interface HistoryState {
@@ -135,6 +144,7 @@ const emptySearch = (gen: number, query = ''): SearchState => ({
   hits: [],
   hasMore: false,
   beforeSeq: null,
+  cid: null, // set by the request that fills the box
   gen,
   loading: false,
   error: null,
@@ -168,7 +178,11 @@ export class HistoryStore {
 
   private settleTimer: ReturnType<typeof setTimeout> | null = null
   private settleGen = -1
-  private debounceTimer: ReturnType<typeof setTimeout> | null = null
+  // One debounce timer per search box: §8 rule 2 — setQuery() touches only the box named by
+  // the current scope, and that includes its timer. A shared timer would let a keystroke in
+  // one box cancel the other box's pending request.
+  private debounceConv: ReturnType<typeof setTimeout> | null = null
+  private debounceAll: ReturnType<typeof setTimeout> | null = null
 
   readonly page: number
   readonly debounceMs: number
@@ -199,8 +213,8 @@ export class HistoryStore {
       scope: 'conversation',
       search: emptySearch(0),
       searchAll: emptyGlobalSearch(0),
-      days: { list: [], cid: null, gen: 0, loading: false },
-      daysAll: { list: [], gen: 0, loading: false },
+      days: { list: [], cid: null, gen: 0, loading: false, error: null },
+      daysAll: { list: [], gen: 0, loading: false, error: null },
       tz: 'UTC',
       dayStartHour: 0,
       prefilter: 'like',
@@ -275,7 +289,8 @@ export class HistoryStore {
     this.gen += 1
     const g = this.gen
     this.cancelSettle()
-    this.cancelDebounce()
+    // Only the per-conversation box is reset below, so only its timer is cancelled.
+    this.cancelDebounce('conversation')
     // A conversation switch bumps days.conv.gen and drops its list (§8 rule 3).
     // days.all and the global hit list are conversation-independent and stay.
     this.daysGen += 1
@@ -296,7 +311,7 @@ export class HistoryStore {
       pendingAnchor: null,
       flash: null,
       error: null,
-      days: { list: [], cid, gen: this.daysGen, loading: false },
+      days: { list: [], cid, gen: this.daysGen, loading: false, error: null },
       search: emptySearch(this.searchGen, query),
     })
     if (this.state.scope === 'conversation' && query.trim() !== '') {
@@ -355,7 +370,7 @@ export class HistoryStore {
       patch.hasMoreBefore = false
       patch.hasMoreAfter = false
       patch.flash = null
-      patch.days = { list: [], cid: conversationId, gen: this.daysGen, loading: false }
+      patch.days = { list: [], cid: conversationId, gen: this.daysGen, loading: false, error: null }
     }
     this.set(patch)
 
@@ -485,9 +500,16 @@ export class HistoryStore {
 
   // ---- §2 / §8 search --------------------------------------------------------------
 
-  private cancelDebounce(): void {
-    if (this.debounceTimer !== null) clearTimeout(this.debounceTimer)
-    this.debounceTimer = null
+  /** Cancels one box's debounce timer (or both, with no argument — dispose only). */
+  private cancelDebounce(scope?: Scope): void {
+    if (scope !== 'all' && this.debounceConv !== null) {
+      clearTimeout(this.debounceConv)
+      this.debounceConv = null
+    }
+    if (scope !== 'conversation' && this.debounceAll !== null) {
+      clearTimeout(this.debounceAll)
+      this.debounceAll = null
+    }
   }
 
   /** Which box the UI is showing right now. */
@@ -496,59 +518,89 @@ export class HistoryStore {
   }
 
   /**
-   * Switching scope only changes which box is displayed (§8 rule 2). Each box keeps its own
-   * generation, so an in-flight answer from the other scope is dropped on arrival; we still
-   * reset the box we are about to show and re-run the query in it, so the two cursors can
-   * never be confused and the panel is never showing another scope's page.
+   * Switching scope changes *which box is displayed*, and §8 rule 2 means that literally:
+   * assign `scope`, nothing else. No copying the query text across, no clearing the box
+   * being left, no refetching the box being entered, no generation bump.
+   *
+   * The generation bump is the actively harmful one: the leaving box's in-flight request
+   * would then be unable to clear its own `loading` (rule 5) and the flag would stay `true`
+   * forever. Its answer is not "stale" — it lands in its own box and is waiting there when
+   * the user switches back. "Stale" is always per box, never across boxes.
    */
   setScope(scope: Scope): void {
     if (this.state.scope === scope) return
-    this.cancelDebounce()
-    const query = this.state.scope === 'all' ? this.state.searchAll.query : this.state.search.query
-    if (scope === 'all') {
-      this.searchAllGen += 1
-      const sag = this.searchAllGen
-      this.set({ scope, searchAll: emptyGlobalSearch(sag, query) })
-      if (query.trim() === '') return
-      this.setSearchAll({ loading: true }) // the user clicked a control; no debounce
-      void this.runSearchAll(query, sag)
-    } else {
-      this.searchGen += 1
-      const sg = this.searchGen
-      this.set({ scope, search: emptySearch(sg, query) })
-      if (query.trim() === '' || this.state.cid === null) return
-      this.setSearch({ loading: true })
-      void this.runSearch(query, sg)
-    }
+    this.set({ scope })
   }
 
   /**
-   * One entry point for the (uncontrolled) input; it feeds whichever box the scope shows.
-   * Both boxes are reset on every query change — §2: keeping old hits with a new query lets
-   * loadMore() page the new query with the old query's cursor.
+   * One entry point for the (uncontrolled) input; it feeds **only** the box the current
+   * scope names (§8 rule 2) — its generation, query, hits, cursor, hasMore and its own
+   * debounce timer. The other box keeps its query and results; that is the point of having
+   * two. Within the box, every query change resets hits + cursor + hasMore (§2), or
+   * loadMore() would page the new query with the old query's cursor.
    */
   setQuery(q: string): void {
+    if (this.state.scope === 'all') this.setQueryAll(q)
+    else this.setQueryConv(q)
+  }
+
+  private setQueryConv(q: string): void {
     this.searchGen += 1
-    this.searchAllGen += 1
     const sg = this.searchGen
-    const sag = this.searchAllGen
-    const scope = this.state.scope
-    this.cancelDebounce()
+    this.cancelDebounce('conversation')
     if (q.trim() === '') {
-      this.set({ search: emptySearch(sg, q), searchAll: emptyGlobalSearch(sag, q) })
+      this.set({ search: emptySearch(sg, q) })
       return
     }
     // `loading` covers the debounce window too, so the panel never flashes "no matches"
     // between keystroke and request; it is still cleared only by the request that owns it.
-    this.set({
-      search: { ...emptySearch(sg, q), loading: scope === 'conversation' },
-      searchAll: { ...emptyGlobalSearch(sag, q), loading: scope === 'all' },
-    })
-    this.debounceTimer = setTimeout(() => {
-      this.debounceTimer = null
-      if (scope === 'all') void this.runSearchAll(q, sag)
-      else void this.runSearch(q, sg)
+    this.set({ search: { ...emptySearch(sg, q), loading: true } })
+    this.debounceConv = setTimeout(() => {
+      this.debounceConv = null
+      void this.runSearch(q, sg)
     }, this.debounceMs)
+  }
+
+  private setQueryAll(q: string): void {
+    this.searchAllGen += 1
+    const sag = this.searchAllGen
+    this.cancelDebounce('all')
+    if (q.trim() === '') {
+      this.set({ searchAll: emptyGlobalSearch(sag, q) })
+      return
+    }
+    this.set({ searchAll: { ...emptyGlobalSearch(sag, q), loading: true } })
+    this.debounceAll = setTimeout(() => {
+      this.debounceAll = null
+      void this.runSearchAll(q, sag)
+    }, this.debounceMs)
+  }
+
+  /**
+   * Re-issue the visible box's query immediately (no debounce — the user pressed a button).
+   * This is the "re-run the query instead" of §8 rule 4: after a jump into another
+   * conversation the per-conversation hit list is still on screen but its `beforeSeq`
+   * belongs to the conversation it was found in, so paging is blocked until this runs. It is
+   * also the retry affordance for a failed search (§2 "When a request fails").
+   */
+  rerunSearch(): void {
+    if (this.state.scope === 'all') {
+      const q = this.state.searchAll.query
+      this.searchAllGen += 1
+      const sag = this.searchAllGen
+      this.cancelDebounce('all')
+      this.set({ searchAll: { ...emptyGlobalSearch(sag, q), loading: q.trim() !== '' } })
+      if (q.trim() === '') return
+      void this.runSearchAll(q, sag)
+    } else {
+      const q = this.state.search.query
+      this.searchGen += 1
+      const sg = this.searchGen
+      this.cancelDebounce('conversation')
+      this.set({ search: { ...emptySearch(sg, q), loading: q.trim() !== '' } })
+      if (q.trim() === '') return
+      void this.runSearch(q, sg)
+    }
   }
 
   private async runSearch(q: string, sg: number): Promise<void> {
@@ -561,11 +613,12 @@ export class HistoryStore {
     if (sg === this.searchGen) this.setSearch({ loading: true, error: null })
     try {
       const resp = await this.api.search(cid, { q, limit: this.searchLimit })
-      if (sg !== this.searchGen) return // stale: query / scope / conversation moved on
+      if (sg !== this.searchGen) return // stale: query / conversation moved on
       this.setSearch({
         hits: resp.hits, // server order, never re-sorted
         hasMore: resp.has_more,
         beforeSeq: resp.next_before_seq,
+        cid, // the conversation this page (and its cursor) belongs to — §8 rule 4
         loading: false,
       })
     } catch (e) {
@@ -596,6 +649,10 @@ export class HistoryStore {
     const s = this.state.search
     const cid = this.state.cid
     if (s.loading || !s.hasMore || s.beforeSeq === null || cid === null) return
+    // §8 rule 4 / pitfall #23: these hits were fetched in another conversation and `beforeSeq`
+    // is one of *its* seqs. Paging it against the open conversation is pitfall #15 through the
+    // back door. Blocked until the query is re-run here — rerunSearch().
+    if (s.cid !== cid) return
     const sg = this.searchGen
     this.setSearch({ loading: true })
     try {
@@ -650,30 +707,31 @@ export class HistoryStore {
     if (cid === null) return
     this.daysGen += 1
     const dg = this.daysGen
-    this.setDays({ cid, gen: dg, loading: true })
+    this.setDays({ cid, gen: dg, loading: true, error: null })
     try {
       const list = await this.api.days(cid)
       if (dg !== this.daysGen) return // stale: another conversation owns days.conv now
-      this.setDays({ list, loading: false })
+      this.setDays({ list, loading: false, error: null })
     } catch (e) {
+      // Stale failures are ignored completely (§2): the flags belong to a newer request now.
       if (dg !== this.daysGen) return
-      this.setDays({ loading: false })
-      this.set({ error: `days: ${errMsg(e)}` })
+      // The error is the calendar's own — a failed /days must not blank the stream, and must
+      // not render as "this conversation has no days". Whatever was loaded stays.
+      this.setDays({ loading: false, error: `days: ${errMsg(e)}` })
     }
   }
 
   private async loadDaysAll(): Promise<void> {
     this.daysAllGen += 1
     const dg = this.daysAllGen
-    this.setDaysAll({ gen: dg, loading: true })
+    this.setDaysAll({ gen: dg, loading: true, error: null })
     try {
       const list = await this.api.daysAll()
       if (dg !== this.daysAllGen) return
-      this.setDaysAll({ list, loading: false })
+      this.setDaysAll({ list, loading: false, error: null })
     } catch (e) {
       if (dg !== this.daysAllGen) return
-      this.setDaysAll({ loading: false })
-      this.set({ error: `days: ${errMsg(e)}` })
+      this.setDaysAll({ loading: false, error: `days: ${errMsg(e)}` })
     }
   }
 }

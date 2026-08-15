@@ -2,11 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createApi } from './api'
 import { Calendar } from './Calendar'
 import { HistoryStore, type AnchorMode, type Platform, type Scope } from './historyStore'
+import { ScrollProvenance, type KeyTarget } from './scrollProvenance'
 import { dayKey, dayLabel, timeLabel } from './time'
 import type { Day, DayConversation, Message, SearchHit } from './types'
 import { useHistoryStore } from './useHistoryStore'
-
-const EDGE_PX = 200 // "near top / near bottom" threshold for paging
 
 export default function App() {
   const listRef = useRef<HTMLDivElement | null>(null)
@@ -14,9 +13,16 @@ export default function App() {
   // Height captured by keepViewport() before a prepend commit; restored in a layout effect (§6).
   const restoreRef = useRef<{ scrollHeight: number } | null>(null)
 
+  // §4 "The scroll-provenance gate": one boolean, set by a real gesture and cleared before
+  // every programmatic scroll. Without it the landing scroll of open() reports "you are at
+  // the top", pages, releases the anchor and the app opens mid-history (pitfall #21).
+  const gate = useMemo(() => new ScrollProvenance(), [])
+  useEffect(() => () => gate.dispose(), [gate])
+
   const store = useMemo(() => {
     const platform: Platform = {
       scrollTo(seq: number, mode: AnchorMode) {
+        gate.programmaticScroll() // this scroll is ours, whatever the browser reports
         const el = listRef.current
         if (!el) return
         if (mode === 'bottom') {
@@ -33,7 +39,7 @@ export default function App() {
       },
     }
     return new HistoryStore(createApi(), platform)
-  }, [])
+  }, [gate])
   useEffect(() => () => store.dispose(), [store])
   // Dev-only handle: lets the browser console (and the §9 verification run) read the state
   // machine directly. Stripped from production builds by `import.meta.env.DEV`.
@@ -66,10 +72,11 @@ export default function App() {
     const r = restoreRef.current
     const el = listRef.current
     if (r && el) {
+      gate.programmaticScroll() // we are moving the list, not the user
       el.scrollTop += el.scrollHeight - r.scrollHeight
       restoreRef.current = null
     }
-  }, [state.messages])
+  }, [gate, state.messages])
 
   // §4 onLayoutChanged: ResizeObserver on the content element + every messages commit.
   useLayoutEffect(() => {
@@ -83,19 +90,46 @@ export default function App() {
     return () => ro.disconnect()
   }, [store])
 
-  // Paging trigger. Web note: browsers fire `scroll` for programmatic scrolls and for the
-  // clamp that happens when the list is replaced, so we do not page while an anchor is
-  // pending (its position is meaningless until it lands) and re-check once after it settles —
-  // otherwise a jump whose row lands at the very top could never load older rows.
-  const maybePage = useCallback(() => {
+  // §4 paging trigger. Browsers fire `scroll` identically for our scrolling and the user's,
+  // so the position threshold is only consulted when the gate says a real gesture is behind
+  // it. Nothing else may call this — in particular not the settle step, which positions the
+  // list and nothing else (a landing at the top *is* near the top).
+  const onScroll = useCallback(() => {
     const el = listRef.current
-    if (!el || store.getState().pendingAnchor !== null) return
-    if (el.scrollTop < EDGE_PX) void store.loadOlder()
-    if (el.scrollHeight - el.scrollTop - el.clientHeight < EDGE_PX) void store.loadNewer()
-  }, [store])
+    if (!el) return
+    gate.noteScroll() // keep the flag alive while the user's own scrolling still arrives
+    gate.maybePage(
+      { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight },
+      {
+        loadOlder: () => void store.loadOlder(),
+        loadNewer: () => void store.loadNewer(),
+      },
+    )
+  }, [gate, store])
+
+  // Gesture end can happen anywhere (the pointer leaves the list while dragging the
+  // scrollbar), so those listeners live on the window — and so does `keydown`: the keys that
+  // scroll the list are delivered to whatever holds focus, which is not always the list.
+  // `gate.keydown` ignores everything that is not a scrolling key and everything typed into a
+  // field, so a search query never arms the gate.
   useEffect(() => {
-    if (state.pendingAnchor === null) maybePage()
-  }, [state.pendingAnchor, maybePage])
+    const end = () => gate.gestureEnd()
+    const key = (e: KeyboardEvent) => {
+      gate.keydown(e.key, e.target as KeyTarget | null)
+    }
+    window.addEventListener('pointerup', end)
+    window.addEventListener('pointercancel', end)
+    window.addEventListener('touchend', end)
+    window.addEventListener('touchcancel', end)
+    window.addEventListener('keydown', key)
+    return () => {
+      window.removeEventListener('pointerup', end)
+      window.removeEventListener('pointercancel', end)
+      window.removeEventListener('touchend', end)
+      window.removeEventListener('touchcancel', end)
+      window.removeEventListener('keydown', key)
+    }
+  }, [gate])
 
   // Calendar: load days when it opens, and again when the conversation or the scope changes
   // while it is open. In 'all' scope the calendar is conversation-independent.
@@ -144,10 +178,13 @@ export default function App() {
 
   const setScope = useCallback(
     (s: Scope) => {
-      store.setScope(s)
+      store.setScope(s) // §8 rule 2: display only — the store copies, clears and fetches nothing
+      // The input is uncontrolled (pitfall #13), so mirror the newly shown box's own query
+      // into the DOM. This moves no state between the boxes: each keeps its own query.
       const st = store.getState()
       const q = s === 'all' ? st.searchAll.query : st.search.query
-      if (q.trim() !== '') setSearchOpen(true)
+      if (searchInputRef.current) searchInputRef.current.value = q
+      setSearchOpen(q.trim() !== '')
     },
     [store],
   )
@@ -155,6 +192,11 @@ export default function App() {
   const multi = state.conversations.length > 1
   const hasQuery = search.query.trim() !== ''
   const showPanel = searchOpen && hasQuery
+  // §8 rule 4: the per-conversation hit list survives a jump into another conversation, but
+  // its `beforeSeq` belongs to the conversation it was found in — paging is blocked until the
+  // query is re-run here. Same affordance doubles as the retry for a failed search.
+  const hitsFromAnotherChat =
+    scope === 'conversation' && !search.loading && hasQuery && state.search.cid !== state.cid
 
   return (
     <div className="app">
@@ -236,6 +278,9 @@ export default function App() {
               days={state.days.list}
               globalDays={state.daysAll.list}
               loading={scope === 'all' ? state.daysAll.loading : state.days.loading}
+              // §2: the calendar's failures are the calendar's own — a failed /days must not
+              // render as "no days with messages" and must not touch the stream banner.
+              error={scope === 'all' ? state.daysAll.error : state.days.error}
               onPickDay={onPickDay}
               onPickDayConversation={onPickDayConversation}
               onClose={() => setCalendarOpen(false)}
@@ -251,7 +296,15 @@ export default function App() {
       )}
 
       <div className={`body${showPanel ? ' with-panel' : ''}`}>
-        <div className="stream" ref={listRef} onScroll={maybePage}>
+        <div
+          className="stream"
+          ref={listRef}
+          onScroll={onScroll}
+          // §4: the only three things that mean "the user is driving" on the web.
+          onPointerDown={() => gate.gestureStart()}
+          onTouchStart={() => gate.gestureStart()}
+          onWheel={() => gate.wheel()}
+        >
           <div className="stream-content" ref={contentRef}>
             {state.loadingStream && state.messages.length === 0 && (
               <div className="stream-note">Loading…</div>
@@ -313,10 +366,17 @@ export default function App() {
                 </li>
               ))}
             </ul>
-            {!search.loading && search.hits.length === 0 && !search.error && (
+            {!search.loading && search.hits.length === 0 && !search.error && !hitsFromAnotherChat && (
               <div className="panel-empty">No matches.</div>
             )}
-            {search.hasMore && (
+            {hitsFromAnotherChat && (
+              <button type="button" className="more-btn" onClick={() => store.rerunSearch()}>
+                {search.hits.length > 0
+                  ? 'Results are from another chat — search this one'
+                  : 'Search this chat'}
+              </button>
+            )}
+            {search.hasMore && !hitsFromAnotherChat && (
               <button
                 type="button"
                 className="more-btn"

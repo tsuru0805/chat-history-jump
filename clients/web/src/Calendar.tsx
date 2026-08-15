@@ -7,6 +7,8 @@ interface Props {
   days: Day[] // used when mode === 'conversation'
   globalDays: GlobalDay[] // used when mode === 'all'
   loading: boolean
+  /** This box's own failure (§2 "When a request fails"): shown here, never as "no days". */
+  error: string | null
   /** mode 'conversation': tapping a day → jumpTo(cid, day.first_seq, 'top') */
   onPickDay: (day: Day) => void
   /** mode 'all': tapping a conversation inside a day → jumpTo(c.conversation_id, c.first_seq, 'top') */
@@ -31,6 +33,7 @@ export function Calendar({
   days,
   globalDays,
   loading,
+  error,
   onPickDay,
   onPickDayConversation,
   onClose,
@@ -150,12 +153,20 @@ export function Calendar({
         </div>
       )}
 
+      {error && (
+        <div className="cal-error" role="alert">
+          {error}
+        </div>
+      )}
+
       <div className="cal-foot">
         {loading
           ? 'Loading days…'
-          : `${keys.length} day${keys.length === 1 ? '' : 's'} with messages${
-              global ? ' (all chats)' : ''
-            }`}
+          : error
+            ? `Could not load days${keys.length ? ' — showing what loaded earlier' : ''}`
+            : `${keys.length} day${keys.length === 1 ? '' : 's'} with messages${
+                global ? ' (all chats)' : ''
+              }`}
       </div>
     </div>
   )
