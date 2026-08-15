@@ -26,7 +26,7 @@
 | [`server/`](server/) | Python 参考后端(FastAPI + SQLite,零业务依赖)。最小 schema、读口(会话内 + 跨会话)、`visible_text` 可插拔钩子、演示库种子、86 个测试 |
 | [`docs/api.md`](docs/api.md) | 读口契约,逐字段 |
 | [`docs/client-algorithm.md`](docs/client-algorithm.md) | **客户端算法**,平台中立伪码:世代、安静期落位、跳转替换/翻页合并、防重入、保视口、日头。给没提供客户端的平台(Flutter / Compose / macOS…)照着落 |
-| [`docs/pitfalls.md`](docs/pitfalls.md) | **坑单 22 条**:服务端 8 + 客户端 6 + 多会话 4 + 审查抓的 2 + 写参考客户端时抓的 2。借鉴前必读 |
+| [`docs/pitfalls.md`](docs/pitfalls.md) | **坑单 23 条**:服务端 8 + 客户端 6 + 多会话 4 + 审查抓的 2 + 写参考客户端时抓的 3。借鉴前必读 |
 | [`clients/web/`](clients/web/) | Vite + React + TypeScript,PWA(可加主屏,壳离线) |
 | [`clients/expo/`](clients/expo/) | Expo / React Native,`FlatList` |
 | [`clients/swiftui/`](clients/swiftui/) | SwiftUI,iOS 17+,`ScrollViewReader` + `LazyVStack` |
@@ -53,7 +53,7 @@ python -m chat_history_jump serve --db demo.db --tz Asia/Tokyo --day-start-hour 
 ```bash
 cd clients/web   && npm i && npm run dev        # 浏览器 http://localhost:5173
 cd clients/expo  && npm i && npx expo start     # iOS/Android 模拟器或 Expo Go
-open clients/swiftui/ChatHistoryJump.xcodeproj  # Xcode → iPhone 模拟器
+cd clients/swiftui && xcodegen generate && open ChatHistoryJump.xcodeproj   # Xcode → iPhone 模拟器
 ```
 
 跑一遍验收动作(三端一致,见 [算法文档 §9](docs/client-algorithm.md#9-what-the-reference-clients-verify)):打开落在最底 → 搜 `lighthouse 🌊` → 点第二条命中,那行居中高亮 → 往上翻过归档界,不重不跳 → 日历点亮有记录的天,点一天落到当天第一句 → 请求在途时换关键词,不闪旧结果 → 切会话,旧锚点不拽新流。

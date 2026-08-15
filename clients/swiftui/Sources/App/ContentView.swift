@@ -60,6 +60,11 @@ struct ContentView: View {
         }
         .task {
             await store.bootstrap(preferredCid: AppConfig.preferredConversation)
+            if let scope = AppConfig.initialScope { store.setScope(scope) }
+            if let q = AppConfig.initialQuery {
+                showSearch = true
+                store.setQuery(q)
+            }
         }
     }
 

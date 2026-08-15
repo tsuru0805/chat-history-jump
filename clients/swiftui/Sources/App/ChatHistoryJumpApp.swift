@@ -19,6 +19,19 @@ enum AppConfig {
     static var preferredConversation: String? {
         UserDefaults.standard.string(forKey: "conversation")
     }
+
+    /// Optional launch argument `-query <text>`: open with the search overlay up and this
+    /// query already typed. Useful for demos and for queries a keyboard cannot produce
+    /// (`-query "lighthouse 🌊"`); `-scope all` opens it in cross-conversation scope.
+    static var initialQuery: String? {
+        let q = UserDefaults.standard.string(forKey: "query")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (q?.isEmpty == false) ? UserDefaults.standard.string(forKey: "query") : nil
+    }
+
+    static var initialScope: SearchScope? {
+        UserDefaults.standard.string(forKey: "scope").flatMap(SearchScope.init(rawValue:))
+    }
 }
 
 @main

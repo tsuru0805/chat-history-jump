@@ -12,40 +12,32 @@ import HistoryCore
 /// The store owns the timer and the generation; this view only forwards signals and performs
 /// the actual `proxy.scrollTo`. (`onGeometryChange(for:)` would be tidier but is iOS 18+.)
 ///
-/// Viewport keeping on prepend (docs §6): `.scrollPosition(id:anchor:)` (iOS 17) bound to
-/// `positionID` — SwiftUI keeps the row identified by the binding at the same place when
-/// rows are inserted before it, so `loadOlder` needs no manual re-anchoring. See README.
+/// Viewport keeping on prepend (docs §6): the **manual** re-anchor in `keepViewport(_:)`, not
+/// `.scrollPosition(id:)`. Measured on iOS 26.5, `.scrollPosition(id:anchor:)`,
+/// `.defaultScrollAnchor(.bottom)` and neither all behave identically here — the rows stay put,
+/// but the new batch above is unreachable until something lays it out. See `keepViewport(_:)`
+/// and the README ("Keeping the viewport when prepending").
 struct HistoryStreamView: View {
     let store: HistoryStore
 
-    /// Row currently at the top of the viewport (kept there across prepends by SwiftUI).
-    @State private var positionID: StreamRowID?
-    /// Seqs of message rows currently instantiated by the lazy stack (≈ visible + a small margin).
-    @State private var visibleSeqs = Set<Int>()
-
-    /// How many rows from either end count as "near the edge" for paging.
-    private let pageTriggerRows = 3
+    /// Whether the paging sentinel at each end is on screen. `onAppear`/`onDisappear` of a
+    /// single edge view are honest visibility signals; the same callbacks on *rows* are not
+    /// (they fire when a lazy row is created, so a prepend re-triggers paging immediately and
+    /// the list runs away to the beginning of the conversation).
+    @State private var topEdgeVisible = false
+    @State private var bottomEdgeVisible = false
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 LazyVStack(spacing: 0) {
-                    if store.loadingOlder {
-                        ProgressView().padding(.vertical, 10)
-                    } else if !store.hasMoreBefore && !store.messages.isEmpty {
-                        Text("Beginning of conversation")
-                            .font(.caption2).foregroundStyle(.tertiary)
-                            .padding(.vertical, 12)
-                    }
+                    topEdge
                     ForEach(store.rows) { row in
                         rowView(row)
                             .id(row.id)
                     }
-                    if store.loadingNewer {
-                        ProgressView().padding(.vertical, 10)
-                    }
+                    bottomEdge
                 }
-                .scrollTargetLayout()
                 .background(
                     GeometryReader { geo in
                         Color.clear.preference(key: ContentSizeKey.self, value: geo.size)
@@ -57,7 +49,7 @@ struct HistoryStreamView: View {
                 // Delivered on the main thread; hop explicitly for strict-concurrency builds.
                 MainActor.assumeIsolated { store.layoutChanged() }
             }
-            .scrollPosition(id: $positionID, anchor: .top)
+            .defaultScrollAnchor(.bottom)
             .overlay { emptyState }
             .onAppear {
                 // §4: the only platform-specific call.
@@ -73,9 +65,13 @@ struct HistoryStreamView: View {
             .onChange(of: store.rows) { _, _ in
                 store.layoutChanged()
             }
+            .onChange(of: store.prependTick) { _, _ in
+                keepViewport(proxy)
+            }
             .onChange(of: store.pendingAnchor == nil) { _, settled in
-                // Once landed, the first rows may already be on screen (a day jump puts the
-                // anchor at the very top): (re)check paging now, since their onAppear is past.
+                // A day jump lands with the anchor at the very top, so the top sentinel is
+                // already on screen and its onAppear is past: re-check now that paging is
+                // allowed again.
                 if settled { maybePage() }
             }
         }
@@ -92,8 +88,43 @@ struct HistoryStreamView: View {
             MessageRowView(message: m,
                            timeLabel: store.keyer.timeLabel(createdAt: m.createdAt),
                            flashed: store.flashSeq == m.seq)
-                .onAppear { rowAppeared(m.seq) }
-                .onDisappear { rowDisappeared(m.seq) }
+                .onAppear { store.layoutChanged() }   // a row materialising is a layout change (§4)
+        }
+    }
+
+    /// Status line + paging sentinel above the first row.
+    ///
+    /// The sentinel is its own view with a **stable identity**, and the status (spinner /
+    /// "beginning of conversation") sits above it. Putting the `if` inside the view that
+    /// carries `onAppear` is a trap: switching branches re-creates the view, `onAppear` fires
+    /// again the moment `loadingOlder` flips back to false, and the list pages forever.
+    private var topEdge: some View {
+        VStack(spacing: 0) {
+            if store.loadingOlder {
+                ProgressView().padding(.vertical, 10)
+            } else if !store.hasMoreBefore && !store.messages.isEmpty {
+                Text("Beginning of conversation")
+                    .font(.caption2).foregroundStyle(.tertiary)
+                    .padding(.vertical, 12)
+            }
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: 1)
+                .onAppear { topEdgeVisible = true; maybePage() }
+                .onDisappear { topEdgeVisible = false }
+        }
+    }
+
+    private var bottomEdge: some View {
+        VStack(spacing: 0) {
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: 1)
+                .onAppear { bottomEdgeVisible = true; maybePage() }
+                .onDisappear { bottomEdgeVisible = false }
+            if store.loadingNewer {
+                ProgressView().padding(.vertical, 10)
+            }
         }
     }
 
@@ -109,30 +140,43 @@ struct HistoryStreamView: View {
         }
     }
 
-    // MARK: layout signals & paging
+    // MARK: §6 keepViewport
 
-    private func rowAppeared(_ seq: Int) {
-        visibleSeqs.insert(seq)
-        store.layoutChanged()   // a row materialising is a layout change (§4)
-        maybePage()
+    /// Prepending into a `LazyVStack` leaves the new rows *unmeasured*: the scroll view keeps
+    /// the rows the user is looking at where they are (good — no jump), but its content origin
+    /// does not extend upwards, so scrolling up does nothing and the older rows are
+    /// unreachable. Measured on iOS 26.5 — identical with `.scrollPosition(id:)`, with
+    /// `.defaultScrollAnchor(.bottom)`, and with neither.
+    ///
+    /// So: scroll to the *new* first row (that lays the batch out), then put the row the user
+    /// was looking at back at the top on the next runloop turn. Paging only starts from the
+    /// top edge, so `prependAnchorSeq` — the row that was first before the merge — is what
+    /// they were looking at.
+    private func keepViewport(_ proxy: ScrollViewProxy) {
+        guard let keep = store.prependAnchorSeq, let newFirst = store.messages.first?.seq,
+              newFirst != keep else { return }
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) { proxy.scrollTo(StreamRowID.message(newFirst), anchor: .top) }
+        Task { @MainActor in
+            var t2 = Transaction()
+            t2.disablesAnimations = true
+            withTransaction(t2) { proxy.scrollTo(StreamRowID.message(keep), anchor: .top) }
+        }
     }
 
-    private func rowDisappeared(_ seq: Int) {
-        visibleSeqs.remove(seq)
-    }
+    // MARK: paging
 
-    /// Page when one of the first/last few loaded rows is on screen. Suppressed while an
-    /// anchor is pending: right after `open`/`jumpTo` the lazy stack briefly materialises rows
-    /// from the top of the new content, and paging would release the anchor before we ever
-    /// landed on it (§4 rule 3 wants paging to release the anchor — on *user* paging).
+    /// Page when an edge sentinel is on screen. Suppressed while an anchor is pending: right
+    /// after `open`/`jumpTo` the lazy stack materialises the edges before the scroll lands, and
+    /// paging would release the anchor before we ever got to it (§4 rule 3 wants paging to
+    /// release the anchor on *user* paging).
     private func maybePage() {
         guard store.pendingAnchor == nil, !store.messages.isEmpty else { return }
-        let head = store.messages.prefix(pageTriggerRows).map(\.seq)
-        if store.hasMoreBefore, !store.loadingOlder, head.contains(where: visibleSeqs.contains) {
+        if topEdgeVisible, store.hasMoreBefore, !store.loadingOlder {
             Task { await store.loadOlder() }
         }
-        let tail = store.messages.suffix(pageTriggerRows).map(\.seq)
-        if store.hasMoreAfter, !store.loadingNewer, tail.contains(where: visibleSeqs.contains) {
+        if bottomEdgeVisible, store.hasMoreAfter, !store.loadingNewer {
             Task { await store.loadNewer() }
         }
     }

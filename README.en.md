@@ -41,7 +41,7 @@ discover. They have nothing to do with our system, or yours — only with the sh
 | [`server/`](server/) | Python reference backend (FastAPI + SQLite, no business dependencies). Minimal schema, the read endpoints (per conversation + across conversations), pluggable `visible_text` hook, demo seed, 86 tests |
 | [`docs/api.md`](docs/api.md) | The endpoint contract, field by field |
 | [`docs/client-algorithm.md`](docs/client-algorithm.md) | **The client algorithm** as platform-neutral pseudo-code: generations, settle-by-quiet-period landing, replace-on-jump / merge-on-page, re-entrancy guards, viewport keeping, day headers. Port it to Flutter / Compose / macOS / a TUI |
-| [`docs/pitfalls.md`](docs/pitfalls.md) | **22 pitfalls**: 8 server-side + 6 client-side + 4 multi-conversation + 2 caught in review + 2 found writing the reference clients. Read before borrowing |
+| [`docs/pitfalls.md`](docs/pitfalls.md) | **23 pitfalls**: 8 server-side + 6 client-side + 4 multi-conversation + 2 caught in review + 3 found writing the reference clients. Read before borrowing |
 | [`clients/web/`](clients/web/) | Vite + React + TypeScript, PWA (installable, offline shell) |
 | [`clients/expo/`](clients/expo/) | Expo / React Native, `FlatList` |
 | [`clients/swiftui/`](clients/swiftui/) | SwiftUI, iOS 17+, `ScrollViewReader` + `LazyVStack` |
@@ -70,7 +70,7 @@ Clients (pick any; all default to `http://127.0.0.1:8890`):
 ```bash
 cd clients/web   && npm i && npm run dev        # browser, http://localhost:5173
 cd clients/expo  && npm i && npx expo start     # iOS/Android simulator or Expo Go
-open clients/swiftui/ChatHistoryJump.xcodeproj  # Xcode → iPhone simulator
+cd clients/swiftui && xcodegen generate && open ChatHistoryJump.xcodeproj   # Xcode → iPhone simulator
 ```
 
 Then run the acceptance script (identical for all three, see

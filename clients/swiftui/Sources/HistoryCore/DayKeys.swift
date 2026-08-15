@@ -5,12 +5,22 @@ import Foundation
 /// (pitfalls #5). Only the *label* is derived here; which days exist and where they start
 /// always comes from `GET /days`.
 ///
-/// The order matters (pitfalls #5): convert to the zone **first**, then move the *wall clock*
-/// back by `dayStartHour`. §7 writes the formula as
-/// `date((created_at - dayStartHour*3600) in tz)`, which is the same thing on every day except
-/// a DST transition — with a 04:00 boundary, New York's 2026-03-08 04:00 lands on March 7 that
-/// way, while the server (Python wall-clock `datetime - timedelta`) says March 8. We match the
-/// server, since disagreeing with it is the actual bug.
+/// The order matters (§7, pitfalls #5): convert to the zone **first**, then move the *wall
+/// clock* back by `dayStartHour`.
+///
+/// Careful with the Swift spelling §7 suggests: `Calendar.date(byAdding: .hour, value: -h)` is
+/// **absolute-time** arithmetic in Foundation, so it produces exactly the epoch subtraction the
+/// doc warns against. Measured, America/New_York, `dayStartHour = 4`, 2026-03-08 04:00 EDT
+/// (the DST-transition case in pitfalls #5):
+///
+///     byAdding(.hour, -4)     → 2026-03-07 23:00  → "2026-03-07"   ✗
+///     epoch − 4*3600          → 2026-03-07 23:00  → "2026-03-07"   ✗
+///     wall clock − 4 h        → 2026-03-08 00:00  → "2026-03-08"   ✓ (what the server says)
+///
+/// The server does `datetime.fromtimestamp(ts, tz) - timedelta(hours=h)`, and Python's aware
+/// datetime arithmetic is wall-clock arithmetic. We reproduce that by re-reading the local wall
+/// clock on a DST-free (UTC) calendar and subtracting there — agreeing with the server is the
+/// whole point of §7.
 public struct DayKeyer: Equatable, Sendable {
     public let timeZone: TimeZone
     public let dayStartHour: Int

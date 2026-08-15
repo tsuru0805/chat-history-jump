@@ -262,15 +262,18 @@ public struct Health: Codable, Equatable, Sendable {
     public let ok: Bool
     public let tz: String
     public let dayStartHour: Int
+    /// `"like"` (default) or `"none"` — informational; the client behaves identically either way.
+    public let prefilter: String?
 
-    public init(ok: Bool, tz: String, dayStartHour: Int) {
+    public init(ok: Bool, tz: String, dayStartHour: Int, prefilter: String? = nil) {
         self.ok = ok
         self.tz = tz
         self.dayStartHour = dayStartHour
+        self.prefilter = prefilter
     }
 
     enum CodingKeys: String, CodingKey {
-        case ok, tz
+        case ok, tz, prefilter
         case dayStartHour = "day_start_hour"
     }
 }

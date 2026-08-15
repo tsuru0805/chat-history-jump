@@ -35,30 +35,30 @@ struct CalendarSheet: View {
     private var daysByKey: [String: DayInfo] {
         switch store.scope {
         case .conversation:
-            return Dictionary(store.days.list.map {
+            return Dictionary(store.daysConv.list.map {
                 ($0.day, DayInfo(count: $0.count, firstSeq: $0.firstSeq, global: nil))
             }, uniquingKeysWith: { a, _ in a })
         case .all:
-            return Dictionary(store.globalDays.list.map {
+            return Dictionary(store.daysAll.list.map {
                 ($0.day, DayInfo(count: $0.count, firstSeq: nil, global: $0))
             }, uniquingKeysWith: { a, _ in a })
         }
     }
 
     private var lastDayKey: String? {
-        store.scope == .all ? store.globalDays.list.last?.day : store.days.list.last?.day
+        store.scope == .all ? store.daysAll.list.last?.day : store.daysConv.list.last?.day
     }
 
     private var dayCount: Int {
-        store.scope == .all ? store.globalDays.list.count : store.days.list.count
+        store.scope == .all ? store.daysAll.list.count : store.daysConv.list.count
     }
 
     private var loading: Bool {
-        store.scope == .all ? store.globalDays.loading : store.days.loading
+        store.scope == .all ? store.daysAll.loading : store.daysConv.loading
     }
 
     private var loadError: String? {
-        store.scope == .all ? store.globalDays.error : store.days.error
+        store.scope == .all ? store.daysAll.error : store.daysConv.error
     }
 
     private var currentMonth: YearMonth {
@@ -75,42 +75,46 @@ struct CalendarSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 12) {
-                scopePicker
-                monthHeader
-                weekdayHeader
-                grid
-                dayDetail
-                Spacer(minLength: 0)
-                footer
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .navigationTitle("Calendar")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
-            }
-            .task { await store.loadCalendar() }
-            .onChange(of: store.scope) { _, _ in
-                selectedDay = nil
-                Task { await store.loadCalendar() }
-            }
+        // A plain header rather than a NavigationStack: inside a sheet the inline navigation
+        // bar overlaps the first row of content.
+        VStack(spacing: 12) {
+            header
+            scopePicker
+            monthHeader
+            weekdayHeader
+            grid
+            dayDetail
+            Spacer(minLength: 0)
+            footer
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 32)                 // clears the sheet's drag indicator
+        .task { await store.loadCalendar() }
+        .onChange(of: store.scope) { _, _ in
+            selectedDay = nil
+            Task { await store.loadCalendar() }
         }
         .presentationDetents([.medium, .large])
     }
 
-    private var scopePicker: some View {
-        Picker("Scope", selection: scopeBinding) {
-            Text("This chat").tag(SearchScope.conversation)
-            Text("All chats").tag(SearchScope.all)
+    private var header: some View {
+        HStack {
+            Text("Calendar").font(.headline)
+            Spacer()
+            Button("Done") { dismiss() }
         }
-        .pickerStyle(.segmented)
-        .disabled(!store.supportsGlobalScope)
-        .accessibilityIdentifier("calendarScopePicker")
+    }
+
+    @ViewBuilder
+    private var scopePicker: some View {
+        if store.supportsGlobalScope {
+            Picker("Scope", selection: scopeBinding) {
+                Text("This chat").tag(SearchScope.conversation)
+                Text("All chats").tag(SearchScope.all)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("calendarScopePicker")
+        }
     }
 
     private var monthHeader: some View {

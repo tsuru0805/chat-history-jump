@@ -2,13 +2,14 @@ import SwiftUI
 import HistoryCore
 
 /// Search field + scope control + hit list, overlaid on the stream. The field is bound straight
-/// to `store.search.query` (updated synchronously in `setQuery`; only the *request* is
+/// to the displayed box's query (updated synchronously in `setQuery`; only the *request* is
 /// debounced — pitfalls #13).
 ///
-/// Scope (docs §8): "This chat" searches `/conversations/{cid}/search`, "All chats" searches
-/// `/search`; the control is disabled when the backend has a single conversation. Tapping a hit
-/// is `jumpTo(hit.conversation_id, hit.seq, .center)` — the conversation id is read from the hit
-/// at tap time (§8 rule 4) — and the hit list is deliberately left on screen afterwards.
+/// Scope (docs §8): "This chat" reads `search.conv` (`/conversations/{cid}/search`), "All chats"
+/// reads `search.all` (`/search`) — two independent boxes, and the control is hidden when the
+/// backend has a single conversation. Tapping a hit is
+/// `jumpTo(hit.conversation_id, hit.seq, .center)` — the conversation id is read from the hit at
+/// tap time (§8 rule 4) — and the hit list is deliberately left on screen afterwards.
 struct SearchOverlay: View {
     let store: HistoryStore
     let onClose: () -> Void
@@ -17,7 +18,7 @@ struct SearchOverlay: View {
     @FocusState private var focused: Bool
 
     private var queryBinding: Binding<String> {
-        Binding(get: { store.search.query }, set: { store.setQuery($0) })
+        Binding(get: { store.displayedSearch.query }, set: { store.setQuery($0) })
     }
 
     private var scopeBinding: Binding<SearchScope> {
@@ -35,7 +36,7 @@ struct SearchOverlay: View {
                         .submitLabel(.search)
                         .focused($focused)
                         .accessibilityIdentifier("searchField")
-                    if !store.search.query.isEmpty {
+                    if !store.displayedSearch.query.isEmpty {
                         Button {
                             store.setQuery("")
                         } label: {
@@ -59,21 +60,26 @@ struct SearchOverlay: View {
         .onAppear { focused = true }
     }
 
+    @ViewBuilder
     private var scopePicker: some View {
-        Picker("Scope", selection: scopeBinding) {
-            Text("This chat").tag(SearchScope.conversation)
-            Text("All chats").tag(SearchScope.all)
+        // Hidden, not disabled, when there is only one conversation (§8, last line).
+        if store.supportsGlobalScope {
+            Picker("Scope", selection: scopeBinding) {
+                Text("This chat").tag(SearchScope.conversation)
+                Text("All chats").tag(SearchScope.all)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .accessibilityIdentifier("scopePicker")
+        } else {
+            Spacer().frame(height: 8)
         }
-        .pickerStyle(.segmented)
-        .disabled(!store.supportsGlobalScope)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .accessibilityIdentifier("scopePicker")
     }
 
     @ViewBuilder
     private var hitList: some View {
-        let s = store.search
+        let s = store.displayedSearch
         if s.hits.isEmpty {
             VStack(spacing: 8) {
                 if s.loading {

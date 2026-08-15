@@ -1,5 +1,6 @@
-# XcodeGen spec. Regenerate the .xcodeproj with:  xcodegen generate
-# (the generated project is committed too, so you can just open it)
+# XcodeGen spec — the .xcodeproj is generated, not committed.
+#   brew install xcodegen && xcodegen generate     (run in this directory)
+# See README.md.
 name: ChatHistoryJump
 options:
   bundleIdPrefix: dev.chathistoryjump
@@ -31,6 +32,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.chathistoryjump.HistoryCore
         DEFINES_MODULE: "YES"
         SKIP_INSTALL: "YES"
+        GENERATE_INFOPLIST_FILE: "YES"
 
   # The SwiftUI reference client.
   ChatHistoryJump:
@@ -52,10 +54,15 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        # The reference server speaks plain HTTP on loopback; allow it (tighten for production).
+        # The reference server speaks plain HTTP on loopback. Allow exactly that — not
+        # arbitrary cleartext. If you point -apiBase at another host, add it here.
         NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            localhost:
+              NSExceptionAllowsInsecureHTTPLoads: true
+            127.0.0.1:
+              NSExceptionAllowsInsecureHTTPLoads: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.chathistoryjump.app
@@ -72,6 +79,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.chathistoryjump.HistoryCoreTests
+        GENERATE_INFOPLIST_FILE: "YES"
 
 schemes:
   ChatHistoryJump:

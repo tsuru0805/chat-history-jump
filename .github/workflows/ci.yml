@@ -63,9 +63,12 @@ jobs:
         working-directory: clients/swiftui
     steps:
       - uses: actions/checkout@v4
-      - run: sudo xcode-select -s /Applications/Xcode_16.4.app || true
       - run: xcodebuild -version
+      # The .xcodeproj is generated from project.yml, never committed (see clients/swiftui/.gitignore)
+      - run: brew install xcodegen
+      - run: xcodegen generate
       - run: |
+          set -o pipefail
           xcodebuild test \
             -project ChatHistoryJump.xcodeproj \
             -scheme ChatHistoryJump \

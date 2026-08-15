@@ -159,7 +159,21 @@ on momentum or on raw offset callbacks that fire during your own animations. The
 exists on the web (`scrollTo` fires `scroll` events) and in SwiftUI (`onAppear` of the top
 row fires while you are programmatically scrolling past it).
 
-### 22. A surviving hit list points into the conversation it was found in
+### 22. Lazy-list callbacks fire on *creation*, not on "the user got here"
+Two shapes of the same mistake, both of which run the list away to the beginning of the
+history in about two swipes:
+
+* **paging driven by a row's `onAppear`** (SwiftUI `LazyVStack`, and any virtualised list
+  with a similar hook): the rows you just prepended are created immediately, so each page
+  triggers the next one;
+* **the `if loading` guard placed around the view that carries the sentinel** instead of
+  inside the action: switching branches changes the view's identity, so the sentinel is
+  re-created, `onAppear` fires again, and the guard you added is what causes the loop.
+
+Guard inside the action. Trigger paging from a scroll-position threshold or a sentinel that
+survives the update, not from the birth of a row.
+
+### 23. A surviving hit list points into the conversation it was found in
 After a cross-conversation jump the per-conversation hit list is still on screen (#18), but
 its paging cursor (`before_seq`) belongs to the conversation it was searched in. "Load more"
 would then page one conversation's cursor against another's messages — pitfall #15 through

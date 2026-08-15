@@ -239,8 +239,19 @@ Prepending older rows must not move what the user is looking at. Platform notes:
   the content element as `onLayoutChanged`; `element.scrollIntoView({block})` as `scrollTo`.
 * **SwiftUI**: `ScrollViewReader` + `LazyVStack` with stable `id`s; call
   `proxy.scrollTo(id, anchor:)` from `onChange` of the message array *and* from the settle
-  timer; on iOS 17+ `scrollPosition(id:)` / `defaultScrollAnchor` help, on older versions
-  re-anchor manually to the previously-first visible id after prepending.
+  timer. Do **not** expect `scrollPosition(id:)` / `defaultScrollAnchor(.bottom)` to solve
+  the prepend case: measured on iOS 26.5 they keep the visible rows still (good) but the
+  content origin does not extend upward, so the prepended batch is unreachable until
+  something lays it out. What works: after a prepend, scroll to the *new* first row, then
+  restore the previously-first row on the next runloop turn.
+  Two more traps, each of which ran our list away to the start of a 373-message
+  conversation in two swipes:
+  * **do not drive paging from a row's `onAppear`** — it fires when a lazy row is *created*,
+    so the rows you just prepended immediately ask for another page;
+  * **do not put the `if loadingOlder` guard inside the view that carries the sentinel's
+    `onAppear`** — switching branches gives the view a new identity, `onAppear` fires again,
+    and you have an infinite paging loop. Guard inside the action, not around the view.</br>
+  (See also pitfall #21: a programmatic scroll fires the same callbacks a user scroll does.)
 
 ## 7. Day headers in the stream
 
@@ -263,11 +274,22 @@ not epoch subtraction:
   it. Read the wall-clock fields with `Intl.DateTimeFormat(locale, { timeZone: tz, … })`
   `.formatToParts()`, then shift the date fields yourself (subtract a day when
   `hour < dayStartHour`).
-* **Swift**: `var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(identifier: tz)!`
-  then `cal.date(byAdding: .hour, value: -dayStartHour, to: local)`.
+* **Swift**: `Calendar.date(byAdding: .hour, value: -dayStartHour, to:)` is **absolute-time**
+  arithmetic — it subtracts real seconds and reproduces the very bug this section warns
+  about. Take the wall-clock components in `tz` (`cal.dateComponents([.year,.month,.day,.hour,…], from:)`),
+  subtract `dayStartHour` from the `hour` field, and let the calendar normalise the date
+  (or equivalently: format the local components, then shift the calendar date yourself).
 
-Check it against a 23-hour day: with `tz = America/New_York`, `dayStartHour = 4`, a message
-at 04:30 local on 2026-03-08 belongs to **2026-03-08**; epoch subtraction says 03-07.
+Check it against a 23-hour day — every platform has a way to get this wrong, and each of
+our three clients did, differently. With `tz = America/New_York`, `dayStartHour = 4`, a
+message at 04:00 local on 2026-03-08:
+
+| method | result |
+|---|---|
+| epoch − `dayStartHour*3600`, then convert | 2026-03-07 ✗ |
+| Swift `Calendar.date(byAdding: .hour, value: -4)` | 2026-03-07 ✗ (it is absolute-time too) |
+| JS `new Date(...).setHours(h-4)` when the runtime zone ≠ `tz` | wrong zone entirely ✗ |
+| convert to `tz`, then shift the wall-clock hour field | **2026-03-08** ✓ (what the server returns) |
 
 Only the *label* is derived client-side; which days exist and where they start
 (`first_seq`) always comes from `GET days`.
@@ -301,8 +323,13 @@ days
 The two searches and the two calendars are **separate state**, because their cursors are
 different types (`before_seq` is an int, the global `cursor` is an opaque string) and their
 lifetimes differ. One shared "cursor" field is how a scope switch ends up sending a number
-where a token belongs. Switching scope changes only which box is displayed; each box keeps
-its own generation, so an in-flight response from the other scope is dropped on arrival.
+where a token belongs.
+
+Switching scope changes only *which box is displayed*. It does **not** bump the leaving
+box's generation and does not cancel its request: that request is still the owner of its own
+`loading` flag, and invalidating it would strand the flag at `true` forever (rule 5). The
+response simply lands in a box the user is not looking at, which is harmless and is what you
+want when they switch back. "Stale" is per box, never across boxes.
 
 `stream.gen` still guards the stream. **Switching `cid` bumps `stream.gen`** exactly like a
 jump does — that is what stops a page of conversation A from landing in conversation B, and
@@ -370,7 +397,7 @@ hit, which may live in yet another conversation.
    never "the conversation that is currently open". Tag `search.conv` with the `cid` it was
    fetched for: after a jump into another conversation the list is still displayed, but its
    `beforeSeq` belongs to the old conversation, so **`loadMore` must be blocked until the
-   query is re-issued** against the open one (pitfall #22). `search.all` has no such problem
+   query is re-issued** against the open one (pitfall #23). `search.all` has no such problem
    — its cursor is conversation-independent.
 5. **Only the owning request clears `loading`.** Every early return on a stale generation
    returns *without* touching the flag, or a dead request unlocks a live one and you get two
