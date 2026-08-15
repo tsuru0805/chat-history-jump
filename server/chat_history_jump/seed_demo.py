@@ -106,7 +106,7 @@ TOPIC_THREADS = {
         "and call the dentist",
         "Dentist added for Thursday.",
         "lighthouse postcard for grandma",
-        "Postcard noted — the one with the lighthouse at dusk.",
+        "Postcard noted — the one with the lighthouse at sunset.",
     ],
 }
 

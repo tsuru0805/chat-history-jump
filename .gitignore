@@ -15,3 +15,6 @@ DerivedData/
 *.xcuserstate
 xcuserdata/
 .build/
+
+# editor/agent local config
+clients/*/.claude/
