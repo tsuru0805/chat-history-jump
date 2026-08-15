@@ -218,9 +218,13 @@ Model it as one explicit boolean, not as a guess about event types:
 ```
 userDriving   false initially
 
-on drag/wheel/touch start:      userDriving = true      -- a real gesture began
+on ANY user input that scrolls:  userDriving = true
+    -- pointer/touch/drag start, wheel, AND keyboard (arrows, PageUp/Down, Home/End, space).
+    -- Keyboard is easy to forget and locks keyboard-only users out of paging entirely.
 on drag end with no momentum:   userDriving = false     -- gesture over, nothing coasting
 on momentum end:                userDriving = false     -- the coast that gesture caused is over
+    -- Platforms without a momentum-end event (the web): clear it when the scrolling a
+    -- gesture caused goes quiet, the same "settle by quiet period" idea as §4.
 before open()/jumpTo()/any programmatic scroll:  userDriving = false
 
 maybePage():
