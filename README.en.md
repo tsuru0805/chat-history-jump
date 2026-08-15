@@ -41,7 +41,7 @@ discover. They have nothing to do with our system, or yours — only with the sh
 | [`server/`](server/) | Python reference backend (FastAPI + SQLite, no business dependencies). Minimal schema, the read endpoints (per conversation + across conversations), pluggable `visible_text` hook, demo seed, 86 tests |
 | [`docs/api.md`](docs/api.md) | The endpoint contract, field by field |
 | [`docs/client-algorithm.md`](docs/client-algorithm.md) | **The client algorithm** as platform-neutral pseudo-code: generations, settle-by-quiet-period landing, replace-on-jump / merge-on-page, re-entrancy guards, viewport keeping, day headers. Port it to Flutter / Compose / macOS / a TUI |
-| [`docs/pitfalls.md`](docs/pitfalls.md) | **20 pitfalls**: 8 server-side + 6 client-side + 4 multi-conversation + 2 caught in review. Read before borrowing |
+| [`docs/pitfalls.md`](docs/pitfalls.md) | **22 pitfalls**: 8 server-side + 6 client-side + 4 multi-conversation + 2 caught in review + 2 found writing the reference clients. Read before borrowing |
 | [`clients/web/`](clients/web/) | Vite + React + TypeScript, PWA (installable, offline shell) |
 | [`clients/expo/`](clients/expo/) | Expo / React Native, `FlatList` |
 | [`clients/swiftui/`](clients/swiftui/) | SwiftUI, iOS 17+, `ScrollViewReader` + `LazyVStack` |
@@ -133,7 +133,10 @@ Full list in [docs/pitfalls.md](docs/pitfalls.md); the ones that hurt most:
 5. **Which day is 01:30?** Configurable `day_start_hour` and `tz`, arithmetic on the
    server, client renders strings only — and convert to the zone *before* shifting the
    wall clock, or DST days land on the wrong date.
-6. **Land by quiet period, not by counting callbacks.** Virtualised lists mount in
+6. **Your own scroll looks like the user's.** On iOS a programmatic `scrollToEnd` emits the
+   same momentum events a flick does, so a paging gate listening to them fires during the
+   landing scroll and the app opens in the middle of the archive. Gate on drag-start.
+7. **Land by quiet period, not by counting callbacks.** Virtualised lists mount in
    batches; "scroll once" lands on wherever the mounted tail was. Generation for identity,
    160 ms without layout change for termination, release on paging entry, cancel the
    previous timer on every new jump. Four review rounds to converge on this.

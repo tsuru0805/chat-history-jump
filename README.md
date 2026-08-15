@@ -26,7 +26,7 @@
 | [`server/`](server/) | Python 参考后端(FastAPI + SQLite,零业务依赖)。最小 schema、读口(会话内 + 跨会话)、`visible_text` 可插拔钩子、演示库种子、86 个测试 |
 | [`docs/api.md`](docs/api.md) | 读口契约,逐字段 |
 | [`docs/client-algorithm.md`](docs/client-algorithm.md) | **客户端算法**,平台中立伪码:世代、安静期落位、跳转替换/翻页合并、防重入、保视口、日头。给没提供客户端的平台(Flutter / Compose / macOS…)照着落 |
-| [`docs/pitfalls.md`](docs/pitfalls.md) | **坑单 20 条**:服务端 8 + 客户端 6 + 多会话 4 + 审查抓的 2。借鉴前必读 |
+| [`docs/pitfalls.md`](docs/pitfalls.md) | **坑单 22 条**:服务端 8 + 客户端 6 + 多会话 4 + 审查抓的 2 + 写参考客户端时抓的 2。借鉴前必读 |
 | [`clients/web/`](clients/web/) | Vite + React + TypeScript,PWA(可加主屏,壳离线) |
 | [`clients/expo/`](clients/expo/) | Expo / React Native,`FlatList` |
 | [`clients/swiftui/`](clients/swiftui/) | SwiftUI,iOS 17+,`ScrollViewReader` + `LazyVStack` |
@@ -90,6 +90,7 @@ python -m chat_history_jump serve --db demo.db --visible-text examples.strip_mar
 5. **凌晨一点半算哪天**——`day_start_hour` 可配、`tz` 可配、算术在服务端做、客户端只渲染字符串;**先转时区再回拨墙钟**,反过来在夏令时那天会错一整天。
 6. **落位靠安静期,不靠数回调**——虚拟化列表分批挂载,「滚一次」落在当时挂载到的尾巴上;世代认身份、160ms 无布局变化算稳、翻页入口即让位、新跳转取消旧定时器。这一条我们四轮 review 才收敛。
 7. **跨会话时 `seq` 会骗人**——A 的 500 和 B 的 500 毫无关系。全局命中列表按时间排、用不透明游标翻页,一条命中是 `(conversation_id, seq)` 一对;拿 A 的 seq 去查 B 的 `context` 不报错,只是安静地给你看错消息。
+8. **你自己的滚动会被当成用户在滚**——iOS 上程序化 `scrollToEnd` 照样发动量事件,于是落位滚动自己触发了「翻上一页」,应用一打开就停在归档中段。翻页闸只认「手指开始拖」。
 
 ## 不做什么(诚实边界)
 
