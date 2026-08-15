@@ -20,7 +20,9 @@ xcodegen generate              # writes ChatHistoryJump.xcodeproj + Sources/App/
 open ChatHistoryJump.xcodeproj # or use xcodebuild, below
 ```
 
-Start the demo server first (`chat-history-jump serve --demo`, see [`server/README.md`](../../server/README.md)),
+Start the demo server first — `python -m chat_history_jump seed --db demo.db --tz Asia/Tokyo`
+then `python -m chat_history_jump serve --db demo.db --tz Asia/Tokyo --day-start-hour 4`
+(see [`server/README.md`](../../server/README.md)) —
 then run the app on a simulator:
 
 ```sh
@@ -109,11 +111,11 @@ Two related traps, both of which produced a list that ran away to the beginning 
 ## Day keys (§7) and DST
 
 `DayKeyer` converts to the server's zone first, then subtracts `dayStartHour` from the **wall
-clock** — matching the server's Python `datetime - timedelta`. §7 suggests
-`Calendar.date(byAdding: .hour, value: -h)` for this; in Foundation that is absolute-time
-arithmetic and produces exactly the epoch-subtraction result the doc warns against (measured:
-America/New_York, `dayStartHour = 4`, 2026-03-08 04:00 EDT → `2026-03-07`, while the server says
-`2026-03-08`). `DayKeyTests` pins this case.
+clock**, matching the server. Note what §7's table calls out as one of the wrong ways:
+`Calendar.date(byAdding: .hour, value: -h)` is *absolute-time* arithmetic in Foundation and
+produces exactly the epoch-subtraction result (measured: America/New_York, `dayStartHour = 4`,
+2026-03-08 04:00 EDT → `2026-03-07`, while the server says `2026-03-08`). `DayKeyTests` pins
+this case.
 
 ## Screenshots
 

@@ -198,16 +198,49 @@ Rules that came from bugs, in order of discovery:
 3. **Paging releases the anchor at the entry of `loadOlder`/`loadNewer`**, not when their
    response arrives — an already-scheduled scroll would otherwise fire against the merged
    list and land on the wrong side, sometimes triggering the next page (a scroll loop).
-   Which makes rule 3's companion mandatory: **only user-initiated scrolling may trigger
-   paging.** Your own landing scroll emits the same events a flick does (momentum callbacks
-   on iOS, `scroll` events on the web), so a paging gate that listens to those fires during
-   the landing, releases the anchor and opens the app in the middle of the history —
-   pitfall #21. Gate on drag-start, not on momentum or offset.
 4. **The settle timer belongs to a generation** and `jumpTo` cancels the previous timer —
    otherwise a stale timer from jump A fires during jump B and clears B's anchor.
 
 `scrollTo(seq, mode)` is the only platform-specific call: `'center'` puts the row
 mid-viewport, `'top'` at the top, `'bottom'` scrolls to the end.
+
+### The scroll-provenance gate (all three of our clients got this wrong, differently)
+
+Rule 3 above only works if **the code cannot mistake its own scrolling for the user's**.
+Every platform reports a programmatic scroll through the same channel as a real one
+(momentum callbacks on iOS, `scroll` events on the web, `onAppear` of a lazily-created row
+in SwiftUI), so "near the top → load older" fires during the landing scroll, which releases
+the anchor and prepends a page — the app opens in the middle of the history and *looks*
+like a landing bug (pitfall #21).
+
+Model it as one explicit boolean, not as a guess about event types:
+
+```
+userDriving   false initially
+
+on drag/wheel/touch start:      userDriving = true      -- a real gesture began
+on drag end with no momentum:   userDriving = false     -- gesture over, nothing coasting
+on momentum end:                userDriving = false     -- the coast that gesture caused is over
+before open()/jumpTo()/any programmatic scroll:  userDriving = false
+
+maybePage():
+    if not userDriving: return        -- our own scrolling never pages
+    if near top and hasMoreBefore and not loadingOlder: loadOlder()
+    if near bottom and hasMoreAfter and not loadingNewer: loadNewer()
+```
+
+Three failure modes, one per client, all found in review — check yours against each:
+
+* **paging called from the settle step.** "The landing finished, let me check whether we
+  are near an edge" pages immediately, because a landing at the top *is* near the top.
+  The settle step positions the list and nothing else.
+* **`userDriving` set on drag start but never cleared** when a drag ends without momentum
+  (a slow drag, or a flick that stops dead). It stays true forever and the next
+  programmatic scroll pages. Clear it on *both* drag-end-without-momentum and momentum-end.
+* **paging from a lazily-created row's `onAppear`** (see pitfall #22): the rows you just
+  prepended are created immediately and ask for the next page. Page from a scroll position
+  threshold, and keep the `if loading` guard *inside* the action — putting it around the
+  view that carries the sentinel changes the view's identity and re-fires `onAppear`.
 
 **`mode` is a request, not a promise.** Near either end of the list — or in a conversation
 shorter than the viewport — the scroll clamps and the row simply cannot sit in the middle.
@@ -387,8 +420,19 @@ hit, which may live in yet another conversation.
    The server orders by `(created_at, id)`; a client that re-sorts by `created_at` alone
    loses the tie-break and shuffles same-second rows on every render. Append pages in the
    order they arrive.
-2. **The cursor type follows the scope** — see the state layout above. Switching scope
-   displays the other box; it never copies a cursor across.
+2. **The cursor type follows the scope** — see the state layout above. Switching scope is
+   **display-only**, and that phrase is meant literally, because all three of our clients
+   first implemented something more helpful and each got it wrong differently:
+   * `setScope` assigns `scope`. Nothing else. It does not copy the query text into the
+     other box, does not clear the box being left, does not refetch the box being entered,
+     and does not bump any generation. (Bumping the leaving box's generation is actively
+     harmful: its in-flight request would then be unable to clear its own `loading`, per
+     rule 5, and the flag stays `true` forever.)
+   * `setQuery(q)` mutates **only the box named by the current scope** — its `gen`, `query`,
+     `hits`, cursor and `hasMore`. The other box keeps its own query and results; that is
+     the point of having two.
+   * A response that arrives for a box the user is not looking at is not "stale". It lands
+     in its own box and is there when they switch back. "Stale" is always per box.
 3. **Only the per-conversation calendar is tied to a `cid`.** Bump `days.conv.gen` and drop
    its list on every conversation switch, or a slow `/conversations/A/days` response paints
    A's dots on B's calendar. `days.all` is conversation-independent and survives.

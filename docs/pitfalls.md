@@ -154,10 +154,15 @@ just like a flick does. Gate paging on momentum and the very first landing scrol
 anchor (rule #11), which prepends 40 rows — **the app opens in the middle of the archive**
 instead of at the newest message. It looks like a landing bug and is actually a paging bug.
 
-Gate paging on **user-initiated** scrolling only (`onScrollBeginDrag` in React Native), never
-on momentum or on raw offset callbacks that fire during your own animations. The same trap
-exists on the web (`scrollTo` fires `scroll` events) and in SwiftUI (`onAppear` of the top
-row fires while you are programmatically scrolling past it).
+Gate paging on **user-initiated** scrolling only, and model it as one explicit boolean you
+set on gesture start and clear on gesture end (both the with-momentum and the
+without-momentum ending) and before every programmatic scroll — see
+[client-algorithm.md §4 "The scroll-provenance gate"](client-algorithm.md#the-scroll-provenance-gate-all-three-of-our-clients-got-this-wrong-differently).
+
+Guessing from event *types* is not enough, and each of our three clients proved it in a
+different way: one paged from the settle step (a landing at the top is "near the top"), one
+set the flag on drag-start but never cleared it when a drag ended without momentum, and one
+paged from a lazily-created row's `onAppear` (#22). Same bug, three costumes.
 
 ### 22. Lazy-list callbacks fire on *creation*, not on "the user got here"
 Two shapes of the same mistake, both of which run the list away to the beginning of the

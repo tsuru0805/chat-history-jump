@@ -5,7 +5,17 @@ anchor) — exposed per conversation, plus **search** and **days** across all co
 for apps that keep one thread per topic. All GET, all JSON. There is no auth in the
 reference server: put it behind whatever already guards your chat backend.
 
-Base URL in the examples: `http://127.0.0.1:8890`.
+Base URL in the examples: `http://127.0.0.1:8890`. Every payload below is a real response
+from the demo database, served exactly as the README shows it:
+
+```bash
+python -m chat_history_jump seed  --db demo.db --tz Asia/Tokyo
+python -m chat_history_jump serve --db demo.db --tz Asia/Tokyo --day-start-hour 4 \
+    --visible-text examples.strip_markers:visible_text
+```
+
+so you can reproduce them verbatim. `server/tests/test_demo_contract.py` pins every value
+printed here, so the contract cannot drift away from the seed again.
 
 ## Conventions
 
@@ -31,8 +41,10 @@ client label the calendar and derive day headers the same way the server does.
 ## `GET /conversations`
 
 ```json
-{ "conversations": [ { "conversation_id": "demo", "count": 656,
-                       "first_at": 1784131200.0, "last_at": 1786809010.0 } ] }
+{ "conversations": [ { "conversation_id": "demo",          "count": 373,
+                       "first_at": 1784116800.0, "last_at": 1786794610.0 },
+                     { "conversation_id": "trip-planning", "count": 4,
+                       "first_at": 1786356000.0, "last_at": 1786356900.0 } ] }
 ```
 Newest-activity first (ties by `conversation_id`). The "chat list" for multi-conversation apps; a
 convenience for demo clients otherwise.
@@ -73,19 +85,19 @@ newest-first, O(rows) per page. `GET /health` reports which mode is active.
 ```json
 {
   "hits": [
-    { "conversation_id": "demo", "seq": 643, "id": 626, "role": "user",
-      "created_at": 1786757400.0, "archived": false,
+    { "conversation_id": "demo", "seq": 351, "id": 342, "role": "user",
+      "created_at": 1786555080.0, "archived": false,
       "snippet_before": "y planning: let's meet at the ",
       "snippet_match":  "lighthouse 🌊",
       "snippet_after":  " at six" },
-    { "conversation_id": "demo", "seq": 602, "id": 586, "role": "user",
-      "created_at": 1786584600.0, "archived": false,
+    { "conversation_id": "demo", "seq": 310, "id": 302, "role": "user",
+      "created_at": 1786308840.0, "archived": true,
       "snippet_before": "y planning: let's meet at the ",
       "snippet_match":  "lighthouse 🌊",
       "snippet_after":  " at six" }
   ],
   "has_more": true,
-  "next_before_seq": 602
+  "next_before_seq": 310
 }
 ```
 
@@ -142,11 +154,11 @@ Anchor resolution:
 
 ```json
 {
-  "anchor_seq": 675, "requested_anchor_seq": null,
+  "anchor_seq": 384, "requested_anchor_seq": null,
   "messages": [
-    { "id": 655, "seq": 673, "role": "assistant", "created_at": 1786798680.0,
-      "archived": false, "text": "Small and good: the plants ..." },
-    { "id": 657, "seq": 675, "role": "assistant", "created_at": 1786809010.0,
+    { "id": 372, "seq": 382, "role": "assistant", "created_at": 1786740780.0,
+      "archived": false, "text": "The lighthouse light turns every twelve seconds, ..." },
+    { "id": 374, "seq": 384, "role": "assistant", "created_at": 1786794610.0,
       "archived": false, "text": "final: a horse walks in" }
   ],
   "has_more_before": true,
@@ -184,12 +196,15 @@ Same matching rule, snippets and `has_more` semantics as the per-conversation se
 ```json
 {
   "hits": [
-    { "conversation_id": "trip-planning", "seq": 1, "id": 660, "role": "user",
-      "created_at": 1786435200.0, "archived": false,
-      "snippet_before": "ok so for the ", "snippet_match": "lighthouse", "snippet_after": " trip, ferry or train?" }
+    { "conversation_id": "demo", "seq": 381, "id": 371, "role": "assistant",
+      "created_at": 1786740300.0, "archived": false,
+      "snippet_before": "The ", "snippet_match": "bakery", "snippet_after": " is called Two Ovens. You like" },
+    { "conversation_id": "demo", "seq": 380, "id": 370, "role": "user",
+      "created_at": 1786739940.0, "archived": false,
+      "snippet_before": "p forgetting the name of that ", "snippet_match": "bakery", "snippet_after": " near the station" }
   ],
   "has_more": true,
-  "next_cursor": "1786435200.0:660"
+  "next_cursor": "1786739940.0:370"
 }
 ```
 
@@ -211,8 +226,8 @@ active that day, each with its own `first_seq`.
 
 ```json
 { "days": [
-  { "day": "2026-08-10", "count": 14, "conversations": [
-      { "conversation_id": "demo",          "count": 10, "first_seq": 590 },
+  { "day": "2026-08-10", "count": 26, "conversations": [
+      { "conversation_id": "demo",          "count": 22, "first_seq": 306 },
       { "conversation_id": "trip-planning", "count": 4,  "first_seq": 1 } ] } ] }
 ```
 

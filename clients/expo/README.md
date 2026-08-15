@@ -8,7 +8,9 @@ or across all of them.
 
 ```bash
 # the demo server, from the repo root (see ../../README.md)
-python -m server --db demo.db --port 8890
+cd ../../server && pip install -e ".[dev]"
+python -m chat_history_jump seed  --db demo.db --tz Asia/Tokyo
+python -m chat_history_jump serve --db demo.db --tz Asia/Tokyo --day-start-hour 4
 
 cd clients/expo
 npm install
