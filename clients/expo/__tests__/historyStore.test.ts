@@ -60,7 +60,7 @@ describe('§3 generations', () => {
     expect(store.getState().pendingAnchor).toEqual({ seq: 100, gen: 3, mode: 'top' });
   });
 
-  test('a stale loadOlder() response is dropped but still clears the guard', async () => {
+  test('a stale loadOlder() response is dropped; the new generation owns the guard', async () => {
     const api = fakeApi();
     const store = new HistoryStore({ api });
     void store.open('demo');
@@ -68,13 +68,56 @@ describe('§3 generations', () => {
     await flush();
     void store.loadOlder();
     expect(store.getState().loadingOlder).toBe(true);
-    void store.jumpTo('demo', 100, 'center'); // bumps gen
+    void store.jumpTo('demo', 100, 'center'); // bumps gen and resets the paging flags
+    expect(store.getState().loadingOlder).toBe(false);
     api.contextD[2].resolve(ctx(msgs(80, 120), 100, true, true));
     await flush();
     api.contextD[1].resolve(ctx(msgs(560, 600), 600)); // stale page
     await flush();
     expect(store.getState().messages.map((m) => m.seq)).toEqual(msgs(80, 120).map((m) => m.seq));
     expect(store.getState().loadingOlder).toBe(false);
+  });
+
+  test('a stale page never unlocks a live one (§8 rule 5)', async () => {
+    const api = fakeApi();
+    const store = new HistoryStore({ api });
+    void store.open('demo');
+    api.contextD[0].resolve(ctx(msgs(600, 640), 640));
+    await flush();
+    void store.loadOlder(); // gen-1 page -> contextD[1]
+    void store.jumpTo('demo', 100, 'center'); // gen 2 -> contextD[2]; flags reset
+    api.contextD[2].resolve(ctx(msgs(80, 120), 100, true, true));
+    await flush();
+    void store.loadOlder(); // gen-2 page -> contextD[3], loadingOlder = true
+    expect(api.contextCalls.length).toBe(4);
+    expect(store.getState().loadingOlder).toBe(true);
+
+    api.contextD[1].resolve(ctx(msgs(560, 600), 600)); // the gen-1 page lands late
+    await flush();
+    expect(store.getState().loadingOlder).toBe(true); // still owned by the live request
+    void store.loadOlder(); // so it stays guarded: no second page on the same cursor
+    expect(api.contextCalls.length).toBe(4);
+    expect(store.getState().messages.map((m) => m.seq)).toEqual(msgs(80, 120).map((m) => m.seq));
+
+    api.contextD[3].resolve(ctx(msgs(40, 80), 80, true, true));
+    await flush();
+    expect(store.getState().loadingOlder).toBe(false);
+    expect(store.getState().messages[0].seq).toBe(40);
+  });
+
+  test('open() resets the paging flags for its own generation', async () => {
+    const api = fakeApi();
+    const store = new HistoryStore({ api });
+    void store.open('demo');
+    api.contextD[0].resolve(ctx(msgs(600, 640), 640, true, true));
+    await flush();
+    void store.loadOlder();
+    void store.loadNewer();
+    expect(store.getState().loadingOlder).toBe(true);
+    expect(store.getState().loadingNewer).toBe(true);
+    void store.open('other');
+    expect(store.getState().loadingOlder).toBe(false);
+    expect(store.getState().loadingNewer).toBe(false);
   });
 });
 

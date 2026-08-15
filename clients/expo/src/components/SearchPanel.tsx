@@ -33,6 +33,10 @@ export function SearchBar({ store, state, onFocus, onCancel }: BarProps) {
       <View style={styles.bar}>
         <TextInput
           ref={inputRef}
+          // `key`: the two scopes are two independent search boxes with their own query
+          // (docs §8), so switching scope remounts the field with that box's text. The field
+          // is still uncontrolled — its value is never written back on change (pitfalls #13).
+          key={state.scope}
           style={styles.input}
           defaultValue={activeSearch(state).query}
           onChangeText={onChangeText}
@@ -61,20 +65,19 @@ interface ScopeProps {
 }
 
 /**
- * docs §8: a segmented control, disabled when the backend only has one conversation.
+ * docs §8: a segmented control, hidden when the backend only has one conversation.
  * It drives the search *and* the calendar — both are "per conversation" or both "global".
  */
 export function ScopeSwitch({ store, state }: ScopeProps) {
-  const disabled = state.conversations.length < 2;
   const onPick = useCallback((s: Scope) => store.setScope(s), [store]);
+  if (state.conversations.length < 2) return null;
   return (
-    <View style={[styles.segment, disabled && styles.segmentDisabled]} testID="scope-switch">
+    <View style={styles.segment} testID="scope-switch">
       {(['conversation', 'all'] as Scope[]).map((s) => {
         const active = state.scope === s;
         return (
           <Pressable
             key={s}
-            disabled={disabled}
             onPress={() => onPick(s)}
             style={[styles.segmentItem, active && styles.segmentItemActive]}
             testID={`scope-${s}`}
@@ -97,15 +100,22 @@ interface ResultsProps {
 }
 
 export function SearchResults({ store, state, onPick }: ResultsProps) {
-  const { tz } = state;
+  const { tz, cid } = state;
   const search = activeSearch(state);
-  const showConversation = state.scope === 'all';
+  const global = state.scope === 'all';
   const onEndReached = useCallback(() => void store.searchLoadMore(), [store]);
   const renderItem = useCallback(
+    // Badge the conversation whenever a hit may not be the open one — in global scope
+    // always, and in conversation scope after a jump moved the stream elsewhere.
     ({ item }: { item: SearchHit }) => (
-      <HitRow hit={item} tz={tz} onPress={onPick} showConversation={showConversation} />
+      <HitRow
+        hit={item}
+        tz={tz}
+        onPress={onPick}
+        showConversation={global || item.conversation_id !== cid}
+      />
     ),
-    [tz, onPick, showConversation],
+    [tz, onPick, global, cid],
   );
   const q = search.query.trim();
   if (!q) {

@@ -198,6 +198,11 @@ Rules that came from bugs, in order of discovery:
 3. **Paging releases the anchor at the entry of `loadOlder`/`loadNewer`**, not when their
    response arrives — an already-scheduled scroll would otherwise fire against the merged
    list and land on the wrong side, sometimes triggering the next page (a scroll loop).
+   Which makes rule 3's companion mandatory: **only user-initiated scrolling may trigger
+   paging.** Your own landing scroll emits the same events a flick does (momentum callbacks
+   on iOS, `scroll` events on the web), so a paging gate that listens to those fires during
+   the landing, releases the anchor and opens the app in the middle of the history —
+   pitfall #21. Gate on drag-start, not on momentum or offset.
 4. **The settle timer belongs to a generation** and `jumpTo` cancels the previous timer —
    otherwise a stale timer from jump A fires during jump B and clears B's anchor.
 
@@ -284,7 +289,9 @@ both with the same code:
 stream   { cid, gen, messages, hasMoreBefore, hasMoreAfter, loadingOlder, loadingNewer, pendingAnchor }
 scope    'conversation' | 'all'                     -- which search + calendar the UI shows
 search
-  .conv  { gen, query, hits, hasMore, beforeSeq:int|null,  loading, error }   -- §1's search.conv
+  .conv  { gen, cid, query, hits, hasMore, beforeSeq:int|null, loading, error }  -- cid = which
+                                        -- conversation these hits came from; paging is blocked
+                                        -- while it differs from stream.cid (rule 4)
   .all   { gen, query, hits, hasMore, cursor:string|null,  loading, error }
 days
   .conv  { gen, cid, list, loading, error }   -- from GET /conversations/{cid}/days
@@ -360,7 +367,11 @@ hit, which may live in yet another conversation.
    A's dots on B's calendar. `days.all` is conversation-independent and survives.
 4. **A hit list outlives the stream it launched.** Hits must never be merged into the
    stream's message list, and a jump must use `hit.conversation_id` — the hit's own field —
-   never "the conversation that is currently open".
+   never "the conversation that is currently open". Tag `search.conv` with the `cid` it was
+   fetched for: after a jump into another conversation the list is still displayed, but its
+   `beforeSeq` belongs to the old conversation, so **`loadMore` must be blocked until the
+   query is re-issued** against the open one (pitfall #22). `search.all` has no such problem
+   — its cursor is conversation-independent.
 5. **Only the owning request clears `loading`.** Every early return on a stale generation
    returns *without* touching the flag, or a dead request unlocks a live one and you get two
    concurrent pages with the same cursor. The same rule applies to `loadingOlder` /

@@ -85,6 +85,8 @@ export interface HealthResponse {
   ok: boolean;
   tz: string;
   day_start_hour: number;
+  /** "like" | "none" — which pre-filter the server runs; informational for the client. */
+  prefilter?: string;
 }
 
 /** The subset of the server the store talks to. Injected so tests can fake it. */

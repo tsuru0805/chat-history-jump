@@ -170,9 +170,9 @@ function Screen() {
       <CalendarModal
         visible={calendarOpen}
         scope={state.scope}
-        days={state.days.list}
-        globalDays={state.globalDays.list}
-        loading={state.scope === 'all' ? state.globalDays.loading : state.days.loading}
+        days={state.days.conv.list}
+        globalDays={state.days.all.list}
+        loading={state.scope === 'all' ? state.days.all.loading : state.days.conv.loading}
         onClose={() => setCalendarOpen(false)}
         onPickDay={onPickDay}
         onPickConversationDay={onPickConversationDay}
@@ -216,5 +216,13 @@ const styles = StyleSheet.create({
   errorBar: { backgroundColor: colors.dangerSoft, paddingHorizontal: 12, paddingVertical: 6 },
   errorText: { color: colors.danger, fontSize: 12 },
   body: { flex: 1 },
-  resultsOverlay: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 },
+  // Opaque: the hit list covers the stream while it is up, so the two never read as one list.
+  resultsOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: colors.surface,
+  },
 });

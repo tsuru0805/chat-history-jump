@@ -79,10 +79,15 @@ export function HistoryList({ store, state }: Props) {
     [store],
   );
 
-  // Paging is driven by *user* scrolling (drag or momentum), never by the programmatic
-  // scrolls the landing loop performs — otherwise the very first layout at offset 0 would
-  // page older and release the anchor before we ever reached the bottom.
-  const userScrolling = useRef(false);
+  // Paging is driven by a *user gesture* only.
+  //
+  // The gate is `onScrollBeginDrag` — a real finger on the list — and nothing else. On iOS a
+  // programmatic `scrollToEnd` / `scrollToIndex` emits onMomentumScrollBegin/End just like a
+  // flick does, so treating momentum as "the user scrolled" makes the landing loop page
+  // itself: the first scroll of a fresh open fires momentum-end at offset 0, loadOlder
+  // releases the pending anchor (docs §4 rule 3), 40 older rows are prepended and the stream
+  // opens in the middle of the archive instead of at the newest row.
+  const userDragging = useRef(false);
   const checkEdges = useCallback(
     (e: NativeScrollEvent) => {
       const { contentOffset, contentSize, layoutMeasurement } = e;
@@ -95,31 +100,28 @@ export function HistoryList({ store, state }: Props) {
   );
   const onScrollBeginDrag = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      userScrolling.current = true;
+      userDragging.current = true;
       checkEdges(e.nativeEvent);
     },
     [checkEdges],
   );
   const onScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      if (userScrolling.current) checkEdges(e.nativeEvent);
+      if (userDragging.current) checkEdges(e.nativeEvent);
     },
     [checkEdges],
   );
   const onScrollEndDrag = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      // the finger left the glass; momentum (if any) still belongs to this gesture
       checkEdges(e.nativeEvent);
-      // momentum may follow; onMomentumScrollBegin re-asserts the flag
-      userScrolling.current = false;
     },
     [checkEdges],
   );
-  const onMomentumScrollBegin = useCallback(() => {
-    userScrolling.current = true;
-  }, []);
   const onMomentumScrollEnd = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      userScrolling.current = false;
+      if (!userDragging.current) return; // programmatic scroll: not a page request
+      userDragging.current = false;
       checkEdges(e.nativeEvent);
     },
     [checkEdges],
@@ -161,7 +163,6 @@ export function HistoryList({ store, state }: Props) {
         onScrollToIndexFailed={onScrollToIndexFailed}
         onScrollBeginDrag={onScrollBeginDrag}
         onScrollEndDrag={onScrollEndDrag}
-        onMomentumScrollBegin={onMomentumScrollBegin}
         onMomentumScrollEnd={onMomentumScrollEnd}
         onScroll={onScroll}
         scrollEventThrottle={32}

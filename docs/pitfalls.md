@@ -144,3 +144,24 @@ origins explicitly (`--cors-origin http://localhost:5173`).
 SQLite takes signed 64-bit. `before_seq=10**30` raises inside the driver and surfaces as a
 500; a global cursor with `id <= 0` silently skips every row sharing that timestamp.
 Bound-check both and return 400 — an opaque cursor is still input.
+
+## Found while writing the reference clients
+
+### 21. A programmatic scroll can look exactly like a user scroll
+On iOS, `scrollToEnd` / `scrollToIndex` emit `onMomentumScrollBegin` / `onMomentumScrollEnd`
+just like a flick does. Gate paging on momentum and the very first landing scroll of
+`open()` reports "you are at the top", which calls `loadOlder()`, which releases the pending
+anchor (rule #11), which prepends 40 rows — **the app opens in the middle of the archive**
+instead of at the newest message. It looks like a landing bug and is actually a paging bug.
+
+Gate paging on **user-initiated** scrolling only (`onScrollBeginDrag` in React Native), never
+on momentum or on raw offset callbacks that fire during your own animations. The same trap
+exists on the web (`scrollTo` fires `scroll` events) and in SwiftUI (`onAppear` of the top
+row fires while you are programmatically scrolling past it).
+
+### 22. A surviving hit list points into the conversation it was found in
+After a cross-conversation jump the per-conversation hit list is still on screen (#18), but
+its paging cursor (`before_seq`) belongs to the conversation it was searched in. "Load more"
+would then page one conversation's cursor against another's messages — pitfall #15 through
+the back door. Tag the hit list with the `cid` it was fetched for and refuse to page it while
+that tag differs from the open conversation (re-run the query instead).
