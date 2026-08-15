@@ -23,10 +23,10 @@
 
 | 目录 | 内容 |
 |---|---|
-| [`server/`](server/) | Python 参考后端(FastAPI + SQLite,零业务依赖)。最小 schema、三读口(会话内 + 跨会话)、`visible_text` 可插拔钩子、演示库种子、65 个测试 |
+| [`server/`](server/) | Python 参考后端(FastAPI + SQLite,零业务依赖)。最小 schema、读口(会话内 + 跨会话)、`visible_text` 可插拔钩子、演示库种子、86 个测试 |
 | [`docs/api.md`](docs/api.md) | 读口契约,逐字段 |
 | [`docs/client-algorithm.md`](docs/client-algorithm.md) | **客户端算法**,平台中立伪码:世代、安静期落位、跳转替换/翻页合并、防重入、保视口、日头。给没提供客户端的平台(Flutter / Compose / macOS…)照着落 |
-| [`docs/pitfalls.md`](docs/pitfalls.md) | **坑单 18 条**,服务端 8(+2 条审查抓的)+ 客户端 6 + 多会话 4。借鉴前必读 |
+| [`docs/pitfalls.md`](docs/pitfalls.md) | **坑单 20 条**:服务端 8 + 客户端 6 + 多会话 4 + 审查抓的 2。借鉴前必读 |
 | [`clients/web/`](clients/web/) | Vite + React + TypeScript,PWA(可加主屏,壳离线) |
 | [`clients/expo/`](clients/expo/) | Expo / React Native,`FlatList` |
 | [`clients/swiftui/`](clients/swiftui/) | SwiftUI,iOS 17+,`ScrollViewReader` + `LazyVStack` |

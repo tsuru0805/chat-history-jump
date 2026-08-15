@@ -65,16 +65,6 @@ If your log keeps rejected drafts / regenerated answers as extra rows, filter th
 them — an anchor pointing at a superseded row must resolve to a completed neighbour,
 not 404, not the draft.
 
-### 8b. Two more the reviewers caught
-Neither is exotic, both are one-liners, both were in our first draft:
-
-* **A history API with no auth must not ship wildcard CORS.** "It only listens on
-  localhost" is not a defence — any web page the user visits can then read their entire
-  chat log from the browser. CORS off by default; the operator lists origins explicitly.
-* **Cursors and anchors are attacker-controlled integers.** SQLite takes signed 64-bit;
-  `before_seq=10**30` raises inside the driver and becomes a 500. Bound-check and return
-  400 (same for a malformed opaque cursor).
-
 ## Client side
 
 ### 9. Landing on the anchor: settle by quiet period, not by count
@@ -138,3 +128,19 @@ the stream's message list, and a jump must use **`hit.conversation_id`** — the
 field — never "whatever conversation is open right now". (Capturing the hit object itself
 in a row callback is fine; its `conversation_id` is immutable. What is not fine is reading
 the ambient `cid` at tap time.)
+
+## Caught in review, before they cost us anything
+
+Every pitfall above is something we shipped and then had to un-ship. These last two were
+found by reviewers reading this repo before it was published — same category of mistake,
+cheaper lesson.
+
+### 19. A history API with no auth must not ship wildcard CORS
+"It only listens on localhost" is not a defence: any web page the user visits can then
+read their entire chat log out of the browser. CORS **off** by default; the operator lists
+origins explicitly (`--cors-origin http://localhost:5173`).
+
+### 20. Cursors and anchors are attacker-controlled integers
+SQLite takes signed 64-bit. `before_seq=10**30` raises inside the driver and surfaces as a
+500; a global cursor with `id <= 0` silently skips every row sharing that timestamp.
+Bound-check both and return 400 — an opaque cursor is still input.

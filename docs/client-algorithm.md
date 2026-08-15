@@ -18,8 +18,9 @@ stream
   loadingNewer   bool
   pendingAnchor  { seq, gen, mode } | null   -- row to land on once layout settles
                                              -- mode: 'center' (search hit) | 'top' (day) | 'bottom' (open)
-search.conv      { gen, query, hits, hasMore, beforeSeq: int|null,    loading }
-days.conv        { gen, cid, list }
+  error          string | null               -- last stream failure (§2 "When a request fails")
+search.conv      { gen, query, hits, hasMore, beforeSeq: int|null,    loading, error }
+days.conv        { gen, cid, list, loading, error }
 tz, dayStartHour, prefilter   from GET /health (day headers §7; prefilter is informational)
 ```
 
@@ -44,8 +45,10 @@ cancel any settle timer (§4)
 if cid changed:
     days.conv.gen += 1; days.conv.list = []; days.conv.cid = cid    -- the old calendar was A's
     search.conv.gen += 1; search.conv.hits = []; search.conv.beforeSeq = null
-                                        -- per-conversation hits were A's too; re-run the query
-                                        -- against the new cid if the search box is non-empty.
+                                        -- per-conversation hits were A's too. Re-run the query
+                                        -- against the new cid only if the box is non-empty AND
+                                        -- scope == 'conversation' (if the user is looking at
+                                        -- global results, refetch when they switch back).
                                         -- search.all / days.all are NOT touched (§8)
 resp = GET /conversations/{cid}/context?before=PAGE&after=0    -- anchor omitted = newest
 if g != gen: return                               -- user already moved on
@@ -116,6 +119,36 @@ append resp.hits (server order, no re-sorting); search.hasMore = resp.has_more
 search.cursor = resp.next_before_seq
 search.loading = false
 ```
+
+### When a request fails
+
+Every operation above can throw: the network drops, the server restarts, a cursor is
+rejected. The rule is the mirror image of the stale-response rule — **a failure is handled
+by its owner and nobody else**:
+
+```
+catch (err):
+    if g != gen (or sg != search.gen, dg != days.gen): return    -- stale failure: ignore it
+                                        -- completely; the flags belong to a newer request now
+    error = describe(err)               -- per box: stream.error / search.*.error / days.*.error
+    clear the loading flag THIS request set (loading / loadingOlder / loadingNewer)
+    leave already-loaded data alone     -- a failed page must not empty the stream
+```
+
+Three consequences worth stating, because forgetting any of them produces a bug that only
+shows up on a bad network:
+
+1. **A stale failure must not clear a live request's flag** — same reasoning as §8 rule 5.
+   The most common form of this bug: a `finally`/`defer` block that clears `loading`
+   unconditionally, which quietly unlocks whichever request is running now.
+2. **A failed `loadOlder` must reset `loadingOlder`,** or the stream is silently frozen —
+   the user scrolls up and nothing ever loads again, with no error visible.
+3. **Errors are per box.** A failed global search must not blank the stream, and a failed
+   `days` load must not look like "this conversation has no messages". Keep an `error` next
+   to each box's `loading` and render it where that box lives.
+
+Retry is the user's job (a "retry" affordance on the failed box); do not auto-retry in a
+loop — with a 500-ing server that turns into a request storm.
 
 ### days.load()            -- when the calendar opens
 ```
@@ -251,11 +284,11 @@ both with the same code:
 stream   { cid, gen, messages, hasMoreBefore, hasMoreAfter, loadingOlder, loadingNewer, pendingAnchor }
 scope    'conversation' | 'all'                     -- which search + calendar the UI shows
 search
-  .conv  { gen, query, hits, hasMore, beforeSeq:int|null,  loading }   -- §1's search.conv
-  .all   { gen, query, hits, hasMore, cursor:string|null,  loading }
+  .conv  { gen, query, hits, hasMore, beforeSeq:int|null,  loading, error }   -- §1's search.conv
+  .all   { gen, query, hits, hasMore, cursor:string|null,  loading, error }
 days
-  .conv  { gen, cid, list, loading }   -- from GET /conversations/{cid}/days
-  .all   { gen, list, loading }        -- from GET /days
+  .conv  { gen, cid, list, loading, error }   -- from GET /conversations/{cid}/days
+  .all   { gen, list, loading, error }        -- from GET /days
 ```
 
 The two searches and the two calendars are **separate state**, because their cursors are

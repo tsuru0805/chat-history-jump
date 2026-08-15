@@ -38,10 +38,10 @@ discover. They have nothing to do with our system, or yours — only with the sh
 
 | path | contents |
 |---|---|
-| [`server/`](server/) | Python reference backend (FastAPI + SQLite, no business dependencies). Minimal schema, the read endpoints (per conversation + across conversations), pluggable `visible_text` hook, demo seed, 65 tests |
+| [`server/`](server/) | Python reference backend (FastAPI + SQLite, no business dependencies). Minimal schema, the read endpoints (per conversation + across conversations), pluggable `visible_text` hook, demo seed, 86 tests |
 | [`docs/api.md`](docs/api.md) | The endpoint contract, field by field |
 | [`docs/client-algorithm.md`](docs/client-algorithm.md) | **The client algorithm** as platform-neutral pseudo-code: generations, settle-by-quiet-period landing, replace-on-jump / merge-on-page, re-entrancy guards, viewport keeping, day headers. Port it to Flutter / Compose / macOS / a TUI |
-| [`docs/pitfalls.md`](docs/pitfalls.md) | **18 pitfalls**: server-side (+2 the reviewers caught), client-side, and multi-conversation. Read before borrowing |
+| [`docs/pitfalls.md`](docs/pitfalls.md) | **20 pitfalls**: 8 server-side + 6 client-side + 4 multi-conversation + 2 caught in review. Read before borrowing |
 | [`clients/web/`](clients/web/) | Vite + React + TypeScript, PWA (installable, offline shell) |
 | [`clients/expo/`](clients/expo/) | Expo / React Native, `FlatList` |
 | [`clients/swiftui/`](clients/swiftui/) | SwiftUI, iOS 17+, `ScrollViewReader` + `LazyVStack` |
