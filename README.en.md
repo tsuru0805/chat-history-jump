@@ -38,7 +38,7 @@ discover. They have nothing to do with our system, or yours — only with the sh
 
 | path | contents |
 |---|---|
-| [`server/`](server/) | Python reference backend (FastAPI + SQLite, no business dependencies). Minimal schema, the read endpoints (per conversation + across conversations), pluggable `visible_text` hook, demo seed, 86 tests |
+| [`server/`](server/) | Python reference backend (FastAPI + SQLite, no business dependencies). Minimal schema, the read endpoints (per conversation + across conversations), pluggable `visible_text` hook, demo seed; the test suite covers every pitfall below and pins each example value printed in the contract |
 | [`docs/api.md`](docs/api.md) | The endpoint contract, field by field |
 | [`docs/client-algorithm.md`](docs/client-algorithm.md) | **The client algorithm** as platform-neutral pseudo-code: generations, settle-by-quiet-period landing, replace-on-jump / merge-on-page, re-entrancy guards, viewport keeping, day headers. Port it to Flutter / Compose / macOS / a TUI |
 | [`docs/pitfalls.md`](docs/pitfalls.md) | **23 pitfalls**: 8 server-side + 6 client-side + 4 multi-conversation + 2 caught in review + 3 found writing the reference clients. Read before borrowing |

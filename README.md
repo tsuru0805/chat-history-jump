@@ -23,7 +23,7 @@
 
 | 目录 | 内容 |
 |---|---|
-| [`server/`](server/) | Python 参考后端(FastAPI + SQLite,零业务依赖)。最小 schema、读口(会话内 + 跨会话)、`visible_text` 可插拔钩子、演示库种子、86 个测试 |
+| [`server/`](server/) | Python 参考后端(FastAPI + SQLite,零业务依赖)。最小 schema、读口(会话内 + 跨会话)、`visible_text` 可插拔钩子、演示库种子;测试覆盖坑单每一条 + 把契约文档里的示例值逐个钉死 |
 | [`docs/api.md`](docs/api.md) | 读口契约,逐字段 |
 | [`docs/client-algorithm.md`](docs/client-algorithm.md) | **客户端算法**,平台中立伪码:世代、安静期落位、跳转替换/翻页合并、防重入、保视口、日头。给没提供客户端的平台(Flutter / Compose / macOS…)照着落 |
 | [`docs/pitfalls.md`](docs/pitfalls.md) | **坑单 23 条**:服务端 8 + 客户端 6 + 多会话 4 + 审查抓的 2 + 写参考客户端时抓的 3。借鉴前必读 |
