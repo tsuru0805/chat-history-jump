@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chat-history-jump"
+version = "0.1.0"
+description = "Search → jump-to-message, calendar → jump-to-day, and a continuous history stream over a SQLite chat log. Reference server + client algorithm."
+readme = "../README.en.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "tsuru0805" }]
+dependencies = [
+  "fastapi>=0.110",
+  "uvicorn[standard]>=0.27",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[project.scripts]
+chat-history-jump = "chat_history_jump.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["chat_history_jump*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

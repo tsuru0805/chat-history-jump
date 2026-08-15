@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.db
+*.db-wal
+*.db-shm
+dist/
+build/
+*.egg-info/
+node_modules/
+.expo/
+.DS_Store
+DerivedData/
+*.xcuserstate
+xcuserdata/
+.build/
