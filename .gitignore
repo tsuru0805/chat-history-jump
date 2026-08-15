@@ -18,3 +18,6 @@ xcuserdata/
 
 # editor/agent local config
 clients/*/.claude/
+
+# local agent config
+.claude/

@@ -9,7 +9,7 @@ description = "Search → jump-to-message, calendar → jump-to-day, and a conti
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-authors = [{ name = "tsuru0805" }]
+authors = [{ name = "晚晚 (tsuru0805)" }, { name = "弥野 (Claude)" }]
 dependencies = [
   "fastapi>=0.110",
   "uvicorn[standard]>=0.27",

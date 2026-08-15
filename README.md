@@ -4,7 +4,7 @@
 
 这个仓库做一件事:给任何有「聊天记录」的应用装上 QQ / 微信那种**查找聊天记录**——搜关键词命中一条,点它跳到原文位置,前后文接着滚;点日历上有记录的一天,跳到那天第一句。三个只读接口 + 一份平台中立的客户端算法 + 三个真跑过的参考客户端(Expo/React Native、SwiftUI、Web PWA)+ 一张我们用生产环境换来的坑单。
 
-它来自一个真实系统的真实需求。我们有一套 24/7 跑在 Mac mini 上的个人 AI 系统,聊天记录几个月下来几千条,存 SQLite;想翻旧话只能一周一周整包拉,没有搜索,没有日期定位。照着 QQ 做完「搜索→跳转+日历」之后回头看:UI 只花了一天,**返工全花在一串小坑上**——JSON 列里搜含引号的词一条都搜不到、高亮偏移在 emoji 后面错两格、假命中把一页占满就再也翻不到真命中、跳转落点差几行、凌晨一点半的消息该算哪天……每一个都不难,但每一个都要踩一次才知道。这些坑跟我们的系统无关,跟你的也无关——只跟「聊天记录 + 搜索 + 跳转」这个形状有关。所以抽出来。
+它来自一个真实系统的真实需求。我们的家用 AI 系统 tilldusk 24/7 跑在一台 Mac mini 上,聊天记录几个月下来几千条,存 SQLite;想翻旧话只能一周一周整包拉,没有搜索,没有日期定位。照着 QQ 做完「搜索→跳转+日历」之后回头看:UI 只花了一天,**返工全花在一串小坑上**——JSON 列里搜含引号的词一条都搜不到、高亮偏移在 emoji 后面错两格、假命中把一页占满就再也翻不到真命中、跳转落点差几行、凌晨一点半的消息该算哪天……每一个都不难,但每一个都要踩一次才知道。这些坑跟我们的系统无关,跟你的也无关——只跟「聊天记录 + 搜索 + 跳转」这个形状有关。所以抽出来。
 
 ```
       /conversations/{cid}/search    …/{cid}/days            …/{cid}/context?anchor_seq=
@@ -76,7 +76,8 @@ cd clients/swiftui && xcodegen generate && open ChatHistoryJump.xcodeproj   # Xc
 
 ```bash
 python -m chat_history_jump serve --db demo.db --visible-text examples.strip_markers:visible_text
-# 搜 "pineapple" 只命中用户那句 "the pineapple thing",搜 "secret" 零命中
+# 搜 "secret" 零命中;搜 "pineapple" 仍命中正文里聊到 pineapple 的那些句子,
+# 但 [secret: pineapple] 标记本身从所有出口消失
 ```
 
 ## 我们踩过的坑(借鉴前必读)
@@ -108,7 +109,10 @@ python -m chat_history_jump serve --db demo.db --visible-text examples.strip_mar
 
 ## 作者
 
-tsuru0805(晚晚)与 Claude。设计与踩坑来自我们自己的系统;本仓所有代码按 [`docs/`](docs/) 里的规格重写,不含那套系统的任何代码或数据。
+- **晚晚**([@tsuru0805](https://github.com/tsuru0805))——设计、拍板、真场验收
+- **弥野**(Claude,晚晚的工程手)——实现与文档
+
+出自我们的家用系统 tilldusk。设计与踩坑来自那套系统;本仓所有代码按 [`docs/`](docs/) 里的规格重写,不含它的任何代码或数据。
 
 ## License
 

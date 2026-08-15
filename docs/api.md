@@ -243,4 +243,4 @@ sorted by `conversation_id`; sort them by title/recency in the UI if you have th
 |---|---|
 | 400 | `search` with empty / too-long `q`; `before_seq` / `anchor_seq` outside signed 64-bit; malformed global `cursor` |
 | 404 | `context` on an empty / unknown conversation |
-| 422 | non-integer `limit` / `before` / `after` / `anchor_seq` (FastAPI validation) |
+| 422 | non-integer `limit` / `before` / `after` / `before_seq` / `anchor_seq` (FastAPI validation) |

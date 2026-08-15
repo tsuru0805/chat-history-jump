@@ -32,9 +32,9 @@ The API base defaults to `http://127.0.0.1:8890`; override it with `VITE_API_BAS
 | file | role |
 |---|---|
 | `src/historyStore.ts` | **the whole state machine** — framework-free, no React import. Sections §1–§8 of the algorithm doc are mapped in the header comment |
-| `src/historyStore.test.ts` | 36 tests: generations, settle timer, replace-on-jump / merge-on-page, re-entrancy, scope rules, per-box errors, day keys |
+| `src/historyStore.test.ts` | the state-machine tests: generations, settle timer, replace-on-jump / merge-on-page, re-entrancy, scope rules, per-box errors, day keys |
 | `src/scrollProvenance.ts` | §4 the scroll-provenance gate: the one `userDriving` boolean that decides whether a `scroll` event may page |
-| `src/scrollProvenance.test.ts` | 17 tests for the gate — "the landing of `open()` pages nothing" (pitfall #21), and the keyboard cases |
+| `src/scrollProvenance.test.ts` | the gate's tests — "the landing of `open()` pages nothing" (pitfall #21), and the keyboard cases |
 | `src/useHistoryStore.ts` | `useSyncExternalStore` binding; React only renders snapshots |
 | `src/api.ts` | fetch wrappers, one per endpoint (per-conversation + global) |
 | `src/types.ts` | wire types, mirroring `docs/api.md`; nothing derived client-side |

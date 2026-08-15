@@ -9,8 +9,8 @@ Three read-only endpoints + one platform-neutral client algorithm + three refere
 clients that actually run (Expo/React Native, SwiftUI, Web PWA) + the list of pitfalls we
 paid for in production.
 
-It comes from a real need in a real system. We run a 24/7 personal AI system on a Mac
-mini; after a few months the chat log was thousands of rows in SQLite, and the only way
+It comes from a real need in a real system. Our home AI system, tilldusk, runs 24/7 on a
+Mac mini; after a few months the chat log was thousands of rows in SQLite, and the only way
 to look at old conversations was to pull whole weeks — no search, no date jump. We built
 the QQ-style "search → jump + calendar" and, looking back, the UI took a day; **the rework
 went into a chain of small traps** — quoted words unsearchable in a JSON column,
@@ -110,7 +110,8 @@ sample hook:
 
 ```bash
 python -m chat_history_jump serve --db demo.db --visible-text examples.strip_markers:visible_text
-# "pineapple" now finds only the user's "the pineapple thing"; "secret" finds nothing
+# "secret" now finds nothing; "pineapple" still finds the lines that talk about pineapple,
+# but the [secret: pineapple] marker itself is gone from every endpoint
 ```
 
 ## Pitfalls we hit (read before borrowing)
@@ -160,9 +161,12 @@ Full list in [docs/pitfalls.md](docs/pitfalls.md); the ones that hurt most:
 
 ## Authors
 
-tsuru0805 (晚晚) with Claude. Design and pitfalls come from our own system; every line in
-this repo was rewritten from the specs in [`docs/`](docs/) and contains none of that
-system's code or data.
+- **晚晚 (Wanwan)** ([@tsuru0805](https://github.com/tsuru0805)) — design, decisions, real-world acceptance
+- **弥野 (Miya)** (Claude, Wanwan's engineering hand) — implementation and documentation
+
+From our home system, tilldusk. The design and the pitfalls come from that system; every
+line in this repo was rewritten from the specs in [`docs/`](docs/) and contains none of
+its code or data.
 
 ## License
 

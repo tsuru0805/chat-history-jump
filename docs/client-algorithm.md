@@ -46,7 +46,7 @@ if cid changed:
     days.conv.gen += 1; days.conv.list = []; days.conv.cid = cid    -- the old calendar was A's
     search.conv.gen += 1; search.conv.hits = []; search.conv.beforeSeq = null
                                         -- per-conversation hits were A's too. Re-run the query
-                                        -- against the new cid only if the box is non-empty AND
+                                        -- against the new cid only if its query is non-empty AND
                                         -- scope == 'conversation' (if the user is looking at
                                         -- global results, refetch when they switch back).
                                         -- search.all / days.all are NOT touched (§8)
@@ -97,26 +97,26 @@ loadingOlder = false
 ```
 search.gen += 1; sg = search.gen
 search.query = q
-search.hits = []; search.cursor = null; search.hasMore = false   -- reset on EVERY query change,
+search.hits = []; search.beforeSeq = null; search.hasMore = false   -- reset on EVERY query change,
                                -- or loadMore() pages the new query with the old query's cursor
 cancel debounce timer
 if q.trim() == "": search.loading = false; return
 after DEBOUNCE_MS:
     search.loading = true
-    resp = GET search?q=q&limit=20
+    resp = GET /conversations/{cid}/search?q=q&limit=20
     if sg != search.gen: return                   -- stale: return without clearing search.loading
-    search.hits = resp.hits; search.hasMore = resp.has_more; search.cursor = resp.next_before_seq
+    search.hits = resp.hits; search.hasMore = resp.has_more; search.beforeSeq = resp.next_before_seq
     search.loading = false
 ```
 
 ### search.loadMore()
 ```
-if search.loading or not search.hasMore or search.cursor == null: return
+if search.loading or not search.hasMore or search.beforeSeq == null: return
 sg = search.gen; search.loading = true
-resp = GET search?q=search.query&limit=20&before_seq=search.cursor
+resp = GET /conversations/{cid}/search?q=search.query&limit=20&before_seq=search.beforeSeq
 if sg != search.gen: return                       -- stale: leave search.loading to its owner
 append resp.hits (server order, no re-sorting); search.hasMore = resp.has_more
-search.cursor = resp.next_before_seq
+search.beforeSeq = resp.next_before_seq
 search.loading = false
 ```
 
@@ -221,6 +221,8 @@ userDriving   false initially
 on ANY user input that scrolls:  userDriving = true
     -- pointer/touch/drag start, wheel, AND keyboard (arrows, PageUp/Down, Home/End, space).
     -- Keyboard is easy to forget and locks keyboard-only users out of paging entirely.
+    -- (It applies where the platform scrolls lists by keyboard — the web. iOS touch lists
+    -- have no keyboard scroll path, so the Expo/SwiftUI clients have nothing to arm.)
 on drag end with no momentum:   userDriving = false     -- gesture over, nothing coasting
 on momentum end:                userDriving = false     -- the coast that gesture caused is over
     -- Platforms without a momentum-end event (the web): clear it when the scrolling a
@@ -232,6 +234,10 @@ maybePage():
     if near top and hasMoreBefore and not loadingOlder: loadOlder()
     if near bottom and hasMoreAfter and not loadingNewer: loadNewer()
 ```
+
+(Also refusing to page while `pendingAnchor` is set is a valid, stricter variant — the
+SwiftUI client does this. It delays a genuine user page by at most one quiet period; §4
+rule 3 still releases the anchor at the pager's entry whenever paging does run.)
 
 Three failure modes, one per client, all found in review — check yours against each:
 

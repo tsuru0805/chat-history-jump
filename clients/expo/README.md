@@ -148,6 +148,6 @@ src/components/HistoryList.tsx    the stream (§4 scrolling, §6 viewport, pagin
 src/components/SearchPanel.tsx    search bar, scope switch, hit rows
 src/components/CalendarModal.tsx  month grid; in "All chats" a day expands to its conversations
 src/components/ConversationPicker.tsx
-__tests__/                    88 Jest tests: store, search/scope rules, §2 failures,
+__tests__/                    Jest tests: store, search/scope rules, §2 failures,
                               the scroll-provenance gate and dayKey
 ```
