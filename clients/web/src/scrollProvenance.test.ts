@@ -286,3 +286,21 @@ describe('ScrollProvenance (§4 the scroll-provenance gate)', () => {
     expect(a.loadNewer).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('keydown reports whether it armed the gate (App only evaluates paging when it did)', () => {
+  it('returns true for a scrolling key outside a field, false otherwise', () => {
+    const gate = new ScrollProvenance()
+    expect(gate.keydown('PageUp', null)).toBe(true)
+    expect(gate.keydown('e', null)).toBe(false)
+    expect(gate.keydown('PageUp', { tagName: 'INPUT' })).toBe(false)
+  })
+
+  it('a rejected keystroke does not re-open a gate that a wheel left open', () => {
+    // the sharp case: wheel armed the gate, then the user types in the search box. The scroll
+    // position has not changed, so evaluating again could only page without being asked.
+    const gate = new ScrollProvenance()
+    gate.wheel()
+    expect(gate.userDriving).toBe(true)
+    expect(gate.keydown('a', { tagName: 'INPUT' })).toBe(false) // App skips evaluatePaging()
+  })
+})

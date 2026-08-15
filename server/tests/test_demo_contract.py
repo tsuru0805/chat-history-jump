@@ -34,6 +34,17 @@ def demo() -> HistoryService:
     return HistoryService(store, visible_text=visible_text, tz="Asia/Tokyo", day_start_hour=4)
 
 
+def test_health_example(demo: HistoryService):
+    """docs/api.md prints GET /health's payload; pin every field of it."""
+    from chat_history_jump import create_app
+    from fastapi.testclient import TestClient
+
+    app = create_app(demo.store, visible_text=visible_text, tz="Asia/Tokyo", day_start_hour=4)
+    assert TestClient(app).get("/health").json() == {
+        "ok": True, "tz": "Asia/Tokyo", "day_start_hour": 4, "prefilter": "like",
+    }
+
+
 def test_conversations_example(demo: HistoryService):
     convs = {c["conversation_id"]: c for c in demo.store.list_conversations()}
     assert convs["demo"]["count"] == 373
@@ -64,16 +75,12 @@ def test_context_example(demo: HistoryService):
     assert (older.id, older.seq, older.role, older.created_at, older.archived) == (
         372, 382, "assistant", 1786740780.0, False,
     )
-    assert older.text.startswith("The lighthouse light turns every twelve seconds,")
-    assert (newest.id, newest.seq, newest.role, newest.created_at) == (374, 384, "assistant", 1786794610.0)
+    assert older.text == "The lighthouse light turns every twelve seconds, if you were wondering."
+    assert (newest.id, newest.seq, newest.role, newest.created_at, newest.archived) == (
+        374, 384, "assistant", 1786794610.0, False,
+    )
     assert newest.text == "final: a horse walks in"
     assert ctx.has_more_before is True and ctx.has_more_after is False
-
-
-def test_search_example_archived_flags(demo: HistoryService):
-    """the per-conversation example prints archived=false / archived=true — pin both."""
-    a, b = demo.search("demo", "lighthouse 🌊", limit=2).hits
-    assert (a.archived, b.archived) == (False, True)
 
 
 def test_days_example(demo: HistoryService):

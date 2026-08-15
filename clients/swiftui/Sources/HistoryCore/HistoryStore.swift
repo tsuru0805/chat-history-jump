@@ -209,6 +209,10 @@ public final class HistoryStore {
     /// scroll closes the gate explicitly anyway.
     static let momentumGrace: Duration = .milliseconds(600)
 
+    deinit {
+        momentumGraceTask?.cancel()   // the grace task must not outlive the store
+    }
+
     public func noteScroll(_ event: ScrollProvenance.Event) {
         provenance.handle(event)
         if case .dragEndedCoasting = event {
@@ -281,7 +285,7 @@ public final class HistoryStore {
         gen += 1
         let g = gen
         cid = newCid
-        provenance.handle(.programmaticScroll)         // §4: a landing is ours, not the user's
+        noteScroll(.programmaticScroll)         // §4: a landing is ours, not the user's
         cancelSettle()
         setMessages([])
         hasMoreBefore = false
@@ -340,7 +344,7 @@ public final class HistoryStore {
         }
         gen += 1                                       // one bump covers switch + jump
         let g = gen
-        provenance.handle(.programmaticScroll)         // §4: the landing is ours
+        noteScroll(.programmaticScroll)         // §4: the landing is ours
         cancelSettle()                                 // §4 rule 4
         pendingAnchor = nil                            // A's anchor cannot land in B
         loadingOlder = false                           // §8 rule 5: the new generation owns them
@@ -657,7 +661,7 @@ public final class HistoryStore {
 
     /// Every scroll the store performs is ours, so the gate closes first (§4).
     private func performScroll(_ p: PendingAnchor) {
-        provenance.handle(.programmaticScroll)
+        noteScroll(.programmaticScroll)
         scrollTo?(p.seq, p.mode)
     }
 

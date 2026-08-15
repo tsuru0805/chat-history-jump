@@ -133,8 +133,13 @@ export default function App() {
   useEffect(() => {
     const end = () => gate.gestureEnd()
     const key = (e: KeyboardEvent) => {
-      gate.keydown(e.key, e.target as KeyTarget | null)
-      evaluatePaging() // same reason as onGestureStart: at a clamped edge no `scroll` follows
+      // Only evaluate when this key actually armed the gate. Evaluating unconditionally would
+      // let a keystroke in the search box page the list whenever the gate happened to still be
+      // open from a wheel a moment ago — the scroll position has not changed, so such an
+      // evaluation can only ever produce a page the user did not ask for.
+      if (gate.keydown(e.key, e.target as KeyTarget | null)) {
+        evaluatePaging() // same reason as onGestureStart: at a clamped edge no `scroll` follows
+      }
     }
     window.addEventListener('pointerup', end)
     window.addEventListener('pointercancel', end)
