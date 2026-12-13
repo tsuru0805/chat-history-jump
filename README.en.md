@@ -2,6 +2,8 @@
 
 [中文](README.md)
 
+[Changelog (in Chinese)](CHANGELOG.md)
+
 One thing, done properly: the **"find in chat history"** feature every messenger has —
 search a keyword, tap a hit, land on the original message with its surroundings and keep
 scrolling; open a calendar, tap a day that has messages, land on that day's first line.
